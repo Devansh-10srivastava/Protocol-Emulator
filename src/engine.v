@@ -2,31 +2,39 @@
  * Copyright (c) 2026 Devansh Srivastava
  * SPDX-License-Identifier: Apache-2.0
  *
- * Layer 1 protocol engine: PC + decoder + wait counter.
+ * Protocol engine, Layer 2: PC + decoder + wait counter + loadable program
+ * memory + clock divider.
  *
- * Instruction format (16 bits):
- *   [15:12] opcode
- *   [11:0]  argument
+ * Instruction format (16 bits):  [15:12] opcode   [11:0] argument
  *
- *   opcode  name  argument          what it does                       cycles
- *   0x0     HALT  -                 stop here (PC does not move)       forever
- *   0x1     SET   [7:0] = pin value drive all 8 output pins at once    1
- *   0x2     WAIT  [11:0] = n        do nothing for n extra cycles      1 + n
- *   0x3     JMP   [4:0] = address   continue at that program line      1
+ *   opcode  name  argument          action                              ticks
+ *   0x0     HALT  -                 stay on this line                   forever
+ *   0x1     SET   [7:0] value       drive all 8 output pins at once     1
+ *   0x2     WAIT  [11:0] n          hold n extra ticks (PC frozen)      1 + n
+ *   0x3     JMP   [4:0] address     continue at that line               1
  *
- * Every instruction takes exactly 1 clock cycle, except WAIT which takes 1 + n.
- * That makes protocol timing exact: SET then WAIT 432 = 434 cycles = one UART
- * bit at 115200 baud with a 50 MHz clock.
+ * A "tick" is one engine step. The clock divider makes one tick every
+ * (div + 1) clock cycles, so every instruction still has an exact,
+ * predictable duration: (ticks) x (div + 1) clock cycles.
+ *
+ * Host-writable addresses (through the loader):
+ *   0x00-0x1F  program memory lines 0..31
+ *   0x80       CONTROL: bit0 = run. Any write also restarts the engine
+ *              at line 0 (PC = 0, wait counter cleared).
+ *   0x81       DIVIDER: engine ticks every (value + 1) clock cycles
  */
 
 `default_nettype none
 
 module engine (
-    input  wire       clk,
-    input  wire       rst_n,
-    input  wire       run,       // engine only advances when run = 1
-    output reg  [7:0] pins_out,  // output pins, set by SET
-    output reg  [4:0] pc         // program counter (exposed for debug/tests)
+    input  wire        clk,
+    input  wire        rst_n,
+    input  wire        enable,    // external pause (ena pin, host loading)
+    input  wire        wr_en,     // write from the loader
+    input  wire [7:0]  wr_addr,
+    input  wire [15:0] wr_data,
+    output reg  [7:0]  pins_out,
+    output reg  [4:0]  pc
 );
 
   localparam OP_HALT = 4'h0;
@@ -34,96 +42,90 @@ module engine (
   localparam OP_WAIT = 4'h2;
   localparam OP_JMP  = 4'h3;
 
-  // ---------------------------------------------------------------
-  // Program memory (Layer 1: hard-coded ROM, 32 lines).
-  // Layer 2 replaces this with memory the host can load.
-  // ---------------------------------------------------------------
-  wire [15:0] instr;
-  program_rom rom (
-      .addr (pc),
-      .data (instr)
-  );
+  localparam ADDR_CONTROL = 8'h80;
+  localparam ADDR_DIVIDER = 8'h81;
 
-  wire [3:0]  opcode = instr[15:12];
-  wire [11:0] arg    = instr[11:0];
+  // ---------------------------------------------------------------
+  // Program memory: 32 lines x 16 bits, built from flip-flops.
+  // Cleared to 0 (= HALT) on reset.
+  // ---------------------------------------------------------------
+  reg [15:0] mem [0:31];
+  integer i;
 
-  // Wait counter: while non-zero, the engine is "holding" a WAIT.
-  reg [11:0] wait_cnt;
+  wire mem_write = wr_en & ~wr_addr[7];   // addresses 0x00-0x7F -> memory
 
   always @(posedge clk) begin
     if (!rst_n) begin
+      for (i = 0; i < 32; i = i + 1)
+        mem[i] <= 16'h0000;
+    end else if (mem_write) begin
+      mem[wr_addr[4:0]] <= wr_data;
+    end
+  end
+
+  wire [15:0] instr  = mem[pc];
+  wire [3:0]  opcode = instr[15:12];
+  wire [11:0] arg    = instr[11:0];
+
+  // ---------------------------------------------------------------
+  // Control registers, clock divider, and the engine core.
+  // ---------------------------------------------------------------
+  reg        run;
+  reg [15:0] div;        // ticks every (div + 1) cycles
+  reg [15:0] div_cnt;
+  reg [11:0] wait_cnt;
+
+  wire active = run & enable;
+  wire tick   = active & (div_cnt == div);
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      run      <= 1'b0;
+      div      <= 16'd0;
+      div_cnt  <= 16'd0;
       pc       <= 5'd0;
       wait_cnt <= 12'd0;
-      pins_out <= 8'hFF;          // idle high: UART line idles at 1
-    end else if (run) begin
-      if (wait_cnt != 12'd0) begin
-        // Holding a WAIT: count down, PC frozen.
-        wait_cnt <= wait_cnt - 12'd1;
-        if (wait_cnt == 12'd1)
-          pc <= pc + 5'd1;        // last wait cycle: move to next line
-      end else begin
-        // Decode the current line.
-        case (opcode)
-          OP_SET: begin
-            pins_out <= arg[7:0];
-            pc       <= pc + 5'd1;
-          end
-          OP_WAIT: begin
-            if (arg == 12'd0)
-              pc <= pc + 5'd1;    // WAIT 0 behaves like a 1-cycle no-op
-            else
-              wait_cnt <= arg;    // this cycle + n counting cycles = 1 + n
-          end
-          OP_JMP: begin
-            pc <= arg[4:0];
-          end
-          default: begin
-            // HALT and unused opcodes: stay on this line.
-            pc <= pc;
-          end
-        endcase
+      pins_out <= 8'hFF;              // idle high: UART line idles at 1
+    end else if (wr_en && wr_addr == ADDR_CONTROL) begin
+      run      <= wr_data[0];         // start / stop, always from line 0
+      pc       <= 5'd0;
+      wait_cnt <= 12'd0;
+      div_cnt  <= 16'd0;
+    end else if (wr_en && wr_addr == ADDR_DIVIDER) begin
+      div      <= wr_data;
+      div_cnt  <= 16'd0;
+    end else if (active) begin
+      // Clock divider: count cycles between ticks.
+      div_cnt <= tick ? 16'd0 : div_cnt + 16'd1;
+
+      if (tick) begin
+        if (wait_cnt != 12'd0) begin
+          // Holding a WAIT: count down, PC frozen.
+          wait_cnt <= wait_cnt - 12'd1;
+          if (wait_cnt == 12'd1)
+            pc <= pc + 5'd1;          // last wait tick: next line
+        end else begin
+          case (opcode)
+            OP_SET: begin
+              pins_out <= arg[7:0];
+              pc       <= pc + 5'd1;
+            end
+            OP_WAIT: begin
+              if (arg == 12'd0)
+                pc <= pc + 5'd1;      // WAIT 0 = 1-tick no-op
+              else
+                wait_cnt <= arg;      // this tick + n ticks = 1 + n
+            end
+            OP_JMP: begin
+              pc <= arg[4:0];
+            end
+            default: begin
+              pc <= pc;               // HALT / unused opcodes: stay
+            end
+          endcase
+        end
       end
     end
   end
 
-endmodule
-
-
-// -------------------------------------------------------------------
-// Hard-coded program: send the letter 'A' (0x41) over UART on pin 0,
-// 115200 baud at 50 MHz (434 cycles per bit), then repeat.
-// 'A' = 0100_0001, sent lowest bit first: 1,0,0,0,0,0,1,0
-// -------------------------------------------------------------------
-module program_rom (
-    input  wire [4:0]  addr,
-    output reg  [15:0] data
-);
-  always @(*) begin
-    case (addr)
-      5'd0:  data = 16'h1001;  // SET  pins=0x01  idle high (tx = pin 0)
-      5'd1:  data = 16'h23E8;  // WAIT 1000       idle gap between bytes
-      5'd2:  data = 16'h1000;  // SET  pins=0x00  start bit
-      5'd3:  data = 16'h21B0;  // WAIT 432
-      5'd4:  data = 16'h1001;  // SET  bit0 = 1
-      5'd5:  data = 16'h21B0;  // WAIT 432
-      5'd6:  data = 16'h1000;  // SET  bit1 = 0
-      5'd7:  data = 16'h21B0;
-      5'd8:  data = 16'h1000;  // SET  bit2 = 0
-      5'd9:  data = 16'h21B0;
-      5'd10: data = 16'h1000;  // SET  bit3 = 0
-      5'd11: data = 16'h21B0;
-      5'd12: data = 16'h1000;  // SET  bit4 = 0
-      5'd13: data = 16'h21B0;
-      5'd14: data = 16'h1000;  // SET  bit5 = 0
-      5'd15: data = 16'h21B0;
-      5'd16: data = 16'h1001;  // SET  bit6 = 1
-      5'd17: data = 16'h21B0;
-      5'd18: data = 16'h1000;  // SET  bit7 = 0
-      5'd19: data = 16'h21B0;
-      5'd20: data = 16'h1001;  // SET  stop bit = 1
-      5'd21: data = 16'h21B0;  // WAIT 432
-      5'd22: data = 16'h3001;  // JMP  1         send 'A' again
-      default: data = 16'h0000; // HALT
-    endcase
-  end
 endmodule
