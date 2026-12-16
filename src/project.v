@@ -2,10 +2,10 @@
  * Copyright (c) 2026 Devansh Srivastava
  * SPDX-License-Identifier: Apache-2.0
  *
- * Day 1 flow-proof design: an 8-bit counter.
- * Purpose: push a trivial design through the full Tiny Tapeout IHP flow
- * (synthesis -> floorplan -> placement -> CTS -> routing -> checks)
- * before the real protocol-emulator RTL replaces it.
+ * Top level: connects the protocol engine to the Tiny Tapeout pins.
+ *   uo_out[7:0] : engine output pins (uo_out[0] = UART TX in the Layer 1 program)
+ *   uio         : unused for now (inputs)
+ *   ui_in       : unused for now
  */
 
 `default_nettype none
@@ -21,22 +21,19 @@ module tt_um_devansh10_protoemu (
     input  wire       rst_n     // reset_n - low to reset
 );
 
-  reg [7:0] count;
+  wire [4:0] pc;
 
-  // Synchronous active-low reset: flops do NOT power up at 0 on silicon,
-  // so every state register must be reset explicitly.
-  always @(posedge clk) begin
-    if (!rst_n)
-      count <= 8'd0;
-    else if (ena)
-      count <= count + 8'd1;
-  end
+  engine eng (
+      .clk      (clk),
+      .rst_n    (rst_n),
+      .run      (ena),
+      .pins_out (uo_out),
+      .pc       (pc)
+  );
 
-  assign uo_out  = count;
   assign uio_out = 8'd0;
-  assign uio_oe  = 8'd0;   // all bidirectional pins are inputs for now
+  assign uio_oe  = 8'd0;
 
-  // Unused inputs, listed to silence lint warnings
-  wire _unused = &{ui_in, uio_in, 1'b0};
+  wire _unused = &{ui_in, uio_in, pc, 1'b0};
 
 endmodule

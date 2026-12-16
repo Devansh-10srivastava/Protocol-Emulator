@@ -4,18 +4,21 @@ Project datasheet. Updated as the design evolves.
 
 ## How it works
 
-Current version is a flow-proof placeholder: an 8-bit counter. On every rising clock edge the
-counter increments by one and drives `uo_out[7:0]`. Holding `rst_n` low resets it to 0.
-All bidirectional pins are inputs (`uio_oe = 0`).
+A small programmable protocol engine. A program counter (PC) steps through a list of 16-bit
+instructions; a decoder executes each one; a wait counter makes exact delays. Every instruction
+takes exactly one clock cycle (`WAIT n` takes 1 + n), so pin timing is cycle-exact.
 
-The final design will be a programmable protocol engine: a small instruction set that drives and samples
-pins with cycle-accurate timing, so that UART, SPI, I2C and other protocols run as firmware.
+Layer 1 (current): the program is hard-coded and sends the letter `A` (0x41) over UART on
+`uo_out[0]` at 434 clock cycles per bit (115200 baud at 50 MHz), then repeats. Instructions:
+`SET` (drive all output pins), `WAIT n`, `JMP`, `HALT`. See `docs/isa.md`.
+
+Next layers make the program loadable by a host, so UART, SPI, I2C and other protocols run as firmware.
 
 ## How to test
 
-1. Apply a clock on `clk` (up to 50 MHz).
+1. Apply a 50 MHz clock on `clk`.
 2. Hold `rst_n` low for a few cycles, then release it.
-3. `uo_out[7:0]` counts up by one per clock and wraps from 255 to 0.
+3. Connect a UART receiver (115200 baud, 8N1) to `uo_out[0]`: it receives `A` repeatedly.
 
 ## External hardware
 
