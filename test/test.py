@@ -457,6 +457,10 @@ class I2CTarget:
         stretch_left, stretched = 0, False
         psda, pscl = 1, 1
         while True:
+            if stretch_left:                       # count down the stretch first,
+                stretch_left -= 1                  # so SCL is held low for exactly
+                if stretch_left == 0:              # stretch_cycles cycles
+                    self.dev_scl_low = 0
             sda, scl = self.lines()
             self.dut.uio_in.value = sda | (scl << 1)
             if scl and pscl and psda and not sda:                  # START
@@ -479,10 +483,6 @@ class I2CTarget:
                     phase, bits, byte, state = "bits", 0, 0, "data"
                     if self.stretch_cycles and not stretched:      # clock stretching
                         self.dev_scl_low, stretch_left, stretched = 1, self.stretch_cycles, True
-            if stretch_left:
-                stretch_left -= 1
-                if stretch_left == 0:
-                    self.dev_scl_low = 0
             psda, pscl = sda, scl
             await ClockCycles(self.dut.clk, 1)
 
