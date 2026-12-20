@@ -1,4 +1,4 @@
-# Instruction set and host interface (Layer 4)
+# Instruction set and host interface (Layer 5)
 
 ## Instructions
 16-bit instructions: `[15:12]` opcode, `[11:0]` argument.
@@ -12,15 +12,25 @@ One tick = `divider + 1` clock cycles.
 | 0x1 | SET | `[7:0]` value | Drive all 8 output pins | 1 |
 | 0x2 | WAIT | `[11:0]` n | Hold n extra ticks (PC frozen) | 1 + n |
 | 0x3 | JMP | `[4:0]` addr | Go to line addr | 1 |
-| 0x4 | SETP | `[2:0]` pin, `[3]` value | Drive one pin, others unchanged | 1 |
+| 0x4 | SETP | `[3:0]` pin, `[4]` value | Drive one pin, others unchanged | 1 |
 | 0x5 | LOOP | `[7:0]` n | Loop counter = n (0 = 256) | 1 |
 | 0x6 | DJNZ | `[4:0]` addr | Counter − 1; jump to addr if result ≠ 0 | 1 |
 | 0x7 | PULL | — | Shift register (OSR) = mailbox byte; stall until one is there | 1 (+ stall) |
-| 0x8 | OUT | `[2:0]` pin, `[3]` side_en, `[6:4]` side_pin, `[7]` side_val, `[8]` msb_first | pin = next OSR bit, shift OSR. If side_en, side_pin = side_val in the same tick | 1 |
+| 0x8 | OUT | `[3:0]` pin, `[7:4]` side_pin, `[8]` side_en, `[9]` side_val, `[10]` msb_first | pin = next OSR bit, shift OSR. If side_en, side_pin = side_val in the same tick | 1 |
 | 0x9 | IN | `[3:0]` input, `[4]` msb_first | Shift one input bit into the input shift register (ISR) | 1 |
 | 0xA | PUSH | — | RX mailbox = ISR for the host. Never stalls; sets overflow if the host hadn't read the previous byte | 1 |
 | 0xB | WAITPIN | `[3:0]` input, `[4]` level | Stall until input == level | 1 (+ stall) |
 | 0xC | JCOND | `[4:0]` addr, `[8:5]` input, `[9]` level | Go to addr if input == level, else next line | 1 |
+
+### Output pin index (SET is uo_out only; SETP, OUT, side-set use this index)
+| Index | Pin | Type | Value 0 | Value 1 |
+|---|---|---|---|---|
+| 0–7 | `uo_out[0..7]` | push-pull | drive low | drive high |
+| 8–14 | `uio[0..6]` | open-drain | pull low | release (external pull-up → 1) |
+| 15 | — | none | — | — |
+
+Open-drain pins are also inputs with the same index, so a program can release a pin and read who is pulling it
+(I2C ACK, clock stretching).
 
 ### Input index (IN, WAITPIN, JCOND)
 | Index | Source |
@@ -55,6 +65,11 @@ byte to the host. See `uart_rx_program()` in `test/isa.py`.
 ### Example: SPI mode 0 controller, MSB first (12 lines; 14 lines full duplex)
 `OUT` puts the data bit on MOSI and drives SCK low in the same tick (side-set); `SETP` raises SCK half a period later.
 See `spi_tx_program()` in `test/isa.py`.
+
+### Example: I2C controller write (31 lines)
+Open-drain SDA = `uio[0]` (index 8), SCL = `uio[1]` (index 9). START, address + data bytes MSB first, ACK bit read
+after each byte, `JCOND` on TX-full to continue while the host queues bytes, then `PUSH` of the ACK bits and STOP.
+`WAITPIN` on SCL after releasing it supports clock stretching. See `i2c_write_program()` in `test/isa.py`.
 
 ## Host port (SPI-style)
 | Pin | Signal |
