@@ -3,7 +3,7 @@ project:
   title:        "Programmable Protocol Emulator"      # Project title
   author:       "Devansh Srivastava"      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "Programmable pin/timing engine that runs UART, SPI and I2C as firmware (Layer 3: shift register, loops, mailbox; UART + SPI programs)"      # One line description of what your project does
+  description:  "Programmable pin/timing engine that runs UART, SPI and I2C as firmware (Layer 4: input pins, UART RX, SPI read, host read-back)"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     50000000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -25,11 +25,11 @@ project:
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).
 pinout:
   # Inputs
-  ui[0]: ""
-  ui[1]: ""
-  ui[2]: ""
-  ui[3]: ""
-  ui[4]: ""
+  ui[0]: "in0 (uart_rx)"
+  ui[1]: "in1 (spi_miso)"
+  ui[2]: "in2"
+  ui[3]: "in3"
+  ui[4]: "in4"
   ui[5]: "load_mosi"
   ui[6]: "load_sck"
   ui[7]: "load_cs_n"
@@ -45,14 +45,14 @@ pinout:
   uo[7]: "pin7"
 
   # Bidirectional pins
-  uio[0]: ""
-  uio[1]: ""
-  uio[2]: ""
-  uio[3]: ""
-  uio[4]: ""
-  uio[5]: ""
-  uio[6]: ""
-  uio[7]: ""
+  uio[0]: "io8"
+  uio[1]: "io9"
+  uio[2]: "io10"
+  uio[3]: "io11"
+  uio[4]: "io12"
+  uio[5]: "io13"
+  uio[6]: "io14"
+  uio[7]: "load_miso"
 
 # Do not change!
 yaml_version: 6
