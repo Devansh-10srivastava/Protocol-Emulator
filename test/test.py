@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2024 Tiny Tapeout
 # SPDX-License-Identifier: Apache-2.0
 #
-# Layer 2-4 tests: the host loads a program over the 3-wire loader
+# Layer 2-5 tests: the host loads a program over the 3-wire loader
 # (ui_in[7]=cs_n, ui_in[6]=sck, ui_in[5]=mosi), starts the engine, and a
 # UART receiver model on uo_out[0] checks what comes out.
 # All checks use top-level pins only, so they also run on the gate-level netlist.
@@ -11,8 +11,9 @@ from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles
 
 from isa import (ADDR_CONTROL, ADDR_DIVIDER, ADDR_MAILBOX, ADDR_STATUS, ADDR_RX, SET,
+                 SETP, WAIT, HALT, UIO,
                  uart_tx_program, uart_tx_mailbox_program, spi_tx_program,
-                 uart_rx_program, spi_xfer_program, mirror_program)
+                 uart_rx_program, spi_xfer_program, mirror_program, i2c_write_program)
 
 BIT_CYCLES = 434          # 50 MHz / 115200 baud
 CLK_PERIOD_NS = 20        # 50 MHz
@@ -417,3 +418,141 @@ async def test_spi_full_duplex(dut):
     dut._log.info(f"device got {[hex(x) for x in sent]}, chip read {[hex(x) for x in replies]}")
     assert sent == [0xA5, 0x3C]
     assert replies == [0x5A, 0xC3]
+
+
+
+# ---------------------------------------------------------------- Layer 5
+@cocotb.test()
+async def test_open_drain_pin(dut):
+    """SETP on pin index 8-14 controls uio[0..6] as open-drain:
+    value 0 = pull low (output enabled, driving 0), value 1 = release (input)."""
+    host = await start(dut)
+    await host.load_and_run([SETP(UIO(2), 0), WAIT(50), SETP(UIO(2), 1), HALT()])
+    await ClockCycles(dut.clk, 10)
+    assert (int(dut.uio_oe.value) >> 2) & 1 == 1, "pulled low: driver enabled"
+    assert (int(dut.uio_out.value) >> 2) & 1 == 0, "pulled low: drives 0"
+    await ClockCycles(dut.clk, 100)
+    assert (int(dut.uio_oe.value) >> 2) & 1 == 0, "released: driver off"
+    assert int(dut.uio_oe.value) == 0x80
+
+
+class I2CTarget:
+    """I2C bus with pull-ups plus a target device at `addr`.
+    Lines are wired-AND: low if the chip OR the device pulls them low.
+    Optionally holds SCL low (clock stretching) after the first ACK."""
+
+    def __init__(self, dut, addr, stretch_cycles=0):
+        self.dut, self.addr, self.stretch_cycles = dut, addr, stretch_cycles
+        self.transactions, self.stretch_len = [], 0
+        self.dev_sda_low = self.dev_scl_low = 0
+
+    def lines(self):
+        oe = int(self.dut.uio_oe.value)
+        sda = 0 if (oe & 1) or self.dev_sda_low else 1
+        scl = 0 if (oe >> 1) & 1 or self.dev_scl_low else 1
+        return sda, scl
+
+    async def run(self):
+        state, phase, bits, byte, selected, cur = "idle", "bits", 0, 0, False, []
+        stretch_left, stretched = 0, False
+        psda, pscl = 1, 1
+        while True:
+            if stretch_left:                       # count down the stretch first,
+                stretch_left -= 1                  # so SCL is held low for exactly
+                if stretch_left == 0:              # stretch_cycles cycles
+                    self.dev_scl_low = 0
+            sda, scl = self.lines()
+            self.dut.uio_in.value = sda | (scl << 1)
+            if scl and pscl and psda and not sda:                  # START
+                state, phase, bits, byte, cur = "addr", "bits", 0, 0, []
+            elif scl and pscl and not psda and sda:                # STOP
+                if state != "idle":
+                    self.transactions.append(cur)
+                state = "idle"
+            elif state != "idle" and scl and not pscl and phase == "bits":   # SCL rise
+                byte, bits = (byte << 1) | sda, bits + 1
+            elif state != "idle" and pscl and not scl:             # SCL fall
+                if phase == "bits" and bits == 8:
+                    if state == "addr":
+                        selected = (byte >> 1) == self.addr
+                    cur.append(byte)
+                    self.dev_sda_low = 1 if selected else 0        # ACK = pull SDA low
+                    phase = "ack"
+                elif phase == "ack":
+                    self.dev_sda_low = 0
+                    phase, bits, byte, state = "bits", 0, 0, "data"
+                    if self.stretch_cycles and not stretched:      # clock stretching
+                        self.dev_scl_low, stretch_left, stretched = 1, self.stretch_cycles, True
+            psda, pscl = sda, scl
+            await ClockCycles(self.dut.clk, 1)
+
+
+I2C_HALF = 40   # ticks per SCL half period (~600 kHz at 50 MHz)
+
+
+async def i2c_write(dut, host, data):
+    """Host side: queue each byte once the mailbox is free, then wait for the
+    pushed ACK bits. (The mailbox holds one byte; writing a second one before the
+    engine has taken the first would overwrite it.)"""
+    for i, b in enumerate(data):
+        if i:
+            for _ in range(50):
+                if (await host.read(ADDR_STATUS)) & 0x1 == 0:
+                    break
+        await host.send_byte(b)
+    for _ in range(100):
+        if (await host.read(ADDR_STATUS)) & 0x2:
+            return await host.read(ADDR_RX)
+    raise AssertionError("I2C transfer never finished")
+
+
+@cocotb.test()
+async def test_i2c_write(dut):
+    """Layer 5: a 31-line program writes [address 0x50 + W, 0x3C, 0x81] to an I2C
+    target over open-drain SDA/SCL (uio[0]/uio[1]); all three bytes are ACKed."""
+    host = await start(dut)
+    target = I2CTarget(dut, 0x50)
+    cocotb.start_soon(target.run())
+    await host.load_and_run(i2c_write_program(half_ticks=I2C_HALF))
+    acks = await i2c_write(dut, host, [0x50 << 1, 0x3C, 0x81])
+    await ClockCycles(dut.clk, 200)
+    dut._log.info(f"target saw {[[hex(b) for b in t] for t in target.transactions]}, acks=0b{acks & 7:03b}")
+    assert target.transactions == [[0xA0, 0x3C, 0x81]]
+    assert acks & 0b111 == 0, "all bytes ACKed (0 = ACK)"
+
+
+@cocotb.test()
+async def test_i2c_nack(dut):
+    """Wrong address: nobody pulls SDA low in the ACK slot, so the chip reads 1 (NACK)."""
+    host = await start(dut)
+    target = I2CTarget(dut, 0x50)
+    cocotb.start_soon(target.run())
+    await host.load_and_run(i2c_write_program(half_ticks=I2C_HALF))
+    acks = await i2c_write(dut, host, [0x51 << 1])
+    assert acks & 1 == 1, "NACK expected"
+
+
+@cocotb.test()
+async def test_i2c_clock_stretching(dut):
+    """The target holds SCL low for 400 cycles after the first ACK. WAITPIN on SCL
+    makes the chip wait instead of running ahead, and the transfer still succeeds."""
+    host = await start(dut)
+    target = I2CTarget(dut, 0x50, stretch_cycles=400)
+    cocotb.start_soon(target.run())
+    await host.load_and_run(i2c_write_program(half_ticks=I2C_HALF))
+
+    async def longest_scl_low():
+        longest = run = 0
+        for _ in range(6000):
+            await ClockCycles(dut.clk, 1)
+            run = run + 1 if not target.lines()[1] else 0
+            longest = max(longest, run)
+        return longest
+
+    meas = cocotb.start_soon(longest_scl_low())
+    acks = await i2c_write(dut, host, [0x50 << 1, 0x99])
+    longest = await meas
+    dut._log.info(f"longest SCL low = {longest} cycles, acks=0b{acks & 3:02b}")
+    assert target.transactions == [[0xA0, 0x99]]
+    assert acks & 0b11 == 0
+    assert longest >= 400, "the chip must have waited for the stretched clock"
