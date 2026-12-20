@@ -11,7 +11,8 @@
  *   ui_in[4:0]  : protocol inputs 0-4 (e.g. UART RX, SPI MISO)
  *   uo_out[7:0] : protocol outputs 0-7 (push-pull)
  *   uio[7]      : load_miso  (chip -> host), always an output
- *   uio[6:0]    : protocol inputs 8-14 (Layer 5 adds open-drain outputs)
+ *   uio[6:0]    : protocol pins 8-14: always readable as inputs, and the
+ *                 engine can pull each one low (open-drain, e.g. I2C)
  */
 
 `default_nettype none
@@ -55,6 +56,7 @@ module tt_um_devansh10_protoemu (
   wire        rd_done;
   wire        miso;
   wire [4:0]  pc;
+  wire [6:0]  od_low;
 
   loader ld (
       .clk       (clk),
@@ -87,11 +89,15 @@ module tt_um_devansh10_protoemu (
       .rd_done  (rd_done),
       .rd_data  (rd_data),
       .pins_out (uo_out),
+      .od_low   (od_low),
       .pc       (pc)
   );
 
+  // uio[7] = MISO, always driven. uio[6:0] = open-drain: when the engine
+  // pulls a pin low, enable its output driver with value 0; otherwise the
+  // pin is an input (released) and an external pull-up makes it 1.
   assign uio_out = {miso, 7'b0000000};
-  assign uio_oe  = 8'b1000_0000;       // uio[7] = MISO output, others inputs
+  assign uio_oe  = {1'b1, od_low};
 
   wire _unused = &{uio_in[7], pc, busy, 1'b0};
 

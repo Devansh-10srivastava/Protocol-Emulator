@@ -20,7 +20,7 @@ def UI(n):             # ui_in[0..4]
     return n
 TX_FULL = 5            # host has put a byte in the mailbox
 RX_FULL = 6            # host hasn't read the last pushed byte yet
-def UIO(n):            # uio[0..6]
+def UIO(n):            # uio[0..6] (same index for input and open-drain output)
     assert 0 <= n <= 6
     return 8 + n
 
@@ -51,9 +51,10 @@ def JMP(addr):
 
 
 def SETP(pin, value):
-    """Drive one pin, leave the others unchanged."""
-    assert 0 <= pin <= 7 and value in (0, 1)
-    return _enc("SETP", (value << 3) | pin)
+    """Drive one pin, leave the others unchanged.
+    pin 0-7 = uo_out (push-pull); pin 8-14 = uio[0..6] open-drain (0 = pull low, 1 = release)."""
+    assert 0 <= pin <= 15 and value in (0, 1)
+    return _enc("SETP", (value << 4) | pin)
 
 
 def LOOP(n):
@@ -76,12 +77,14 @@ def PULL():
 def OUT(pin, msb_first=False, side=None):
     """Put the next shift-register bit on `pin` and shift.
     side=(side_pin, side_value) also drives a second pin in the same tick."""
-    arg = pin & 7
+    assert 0 <= pin <= 15
+    arg = pin
     if side is not None:
         side_pin, side_val = side
-        arg |= (1 << 3) | ((side_pin & 7) << 4) | ((side_val & 1) << 7)
+        assert 0 <= side_pin <= 15 and side_val in (0, 1)
+        arg |= (side_pin << 4) | (1 << 8) | (side_val << 9)
     if msb_first:
-        arg |= 1 << 8
+        arg |= 1 << 10
     return _enc("OUT", arg)
 
 
@@ -210,4 +213,46 @@ def mirror_program(src=UI(2), pin=0):
         JMP(0),                       # 2
         SETP(pin, 1),                 # 3
         JMP(0),                       # 4
+    ]
+
+
+def i2c_write_program(sda=UIO(0), scl=UIO(1), half_ticks=20):
+    """Layer 5: I2C controller write (31 lines). Open-drain SDA/SCL on uio[0]/uio[1].
+    Host puts the address byte, then data bytes, in the mailbox. The program sends
+    START, each byte MSB first, reads the ACK bit, keeps going while the host has
+    queued another byte (JCOND on TX_FULL), then pushes the ACK bits (0 = ACK,
+    last byte in bit 0) and sends STOP. WAITPIN on SCL supports clock stretching."""
+    h = half_ticks
+    return [
+        PULL(),                       # 0: address byte
+        SETP(sda, 0),                 # 1: START = SDA falls while SCL high
+        WAIT(h - 1),                  # 2
+        LOOP(8),                      # 3: byte:
+        SETP(scl, 0),                 # 4:   SCL low
+        OUT(sda, msb_first=True),     # 5:   data changes only while SCL is low
+        WAIT(h - 2),                  # 6
+        SETP(scl, 1),                 # 7:   release SCL
+        WAITPIN(scl, 1),              # 8:   clock stretching: wait until it is really high
+        WAIT(h - 2),                  # 9
+        DJNZ(4),                      # 10
+        SETP(scl, 0),                 # 11: 9th clock (ACK)
+        SETP(sda, 1),                 # 12: release SDA: the target pulls it low to ACK
+        WAIT(h - 2),                  # 13
+        SETP(scl, 1),                 # 14
+        WAITPIN(scl, 1),              # 15
+        IN(sda, msb_first=True),      # 16: ACK bit (0 = ACK)
+        WAIT(h - 3),                  # 17
+        JCOND(21, TX_FULL, 1),        # 18: another byte queued?
+        SETP(scl, 0),                 # 19
+        JMP(24),                      # 20: no: finish
+        SETP(scl, 0),                 # 21: yes:
+        PULL(),                       # 22
+        JMP(3),                       # 23
+        PUSH(),                       # 24: ACK bits -> host
+        SETP(sda, 0),                 # 25: STOP = SDA rises while SCL high
+        WAIT(h - 1),                  # 26
+        SETP(scl, 1),                 # 27
+        WAIT(h - 1),                  # 28
+        SETP(sda, 1),                 # 29
+        JMP(0),                       # 30
     ]
