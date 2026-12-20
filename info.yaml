@@ -3,7 +3,7 @@ project:
   title:        "Programmable Protocol Emulator"      # Project title
   author:       "Devansh Srivastava"      # Your name
   discord:      ""      # Your discord username, for communication and automatically assigning you a Tapeout role (optional)
-  description:  "Programmable pin/timing engine that runs UART, SPI and I2C as firmware (Layer 5: open-drain pins, I2C; UART TX/RX, SPI)"      # One line description of what your project does
+  description:  "Programmable protocol engine: UART, SPI and I2C run as firmware, plus a timestamped capture unit"      # One line description of what your project does
   language:     "Verilog" # other examples include SystemVerilog, Amaranth, VHDL, etc
   clock_hz:     50000000       # Clock frequency in Hz (or 0 if not applicable)
 
@@ -20,6 +20,7 @@ project:
     - "project.v"
     - "engine.v"
     - "loader.v"
+    - "capture.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.
 # This section is for the datasheet/website. Use descriptive names (e.g., RX, TX, MOSI, SCL, SEG_A, etc.).

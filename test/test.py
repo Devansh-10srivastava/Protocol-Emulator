@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2024 Tiny Tapeout
 # SPDX-License-Identifier: Apache-2.0
 #
-# Layer 2-5 tests: the host loads a program over the 3-wire loader
+# Layer 2-6 tests: the host loads a program over the 3-wire loader
 # (ui_in[7]=cs_n, ui_in[6]=sck, ui_in[5]=mosi), starts the engine, and a
 # UART receiver model on uo_out[0] checks what comes out.
 # All checks use top-level pins only, so they also run on the gate-level netlist.
@@ -11,6 +11,7 @@ from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles
 
 from isa import (ADDR_CONTROL, ADDR_DIVIDER, ADDR_MAILBOX, ADDR_STATUS, ADDR_RX, SET,
+                 ADDR_CAPTURE, ADDR_CAP_DIV, ADDR_CAP_INFO, ADDR_CAP_TIME,
                  SETP, WAIT, HALT, UIO,
                  uart_tx_program, uart_tx_mailbox_program, spi_tx_program,
                  uart_rx_program, spi_xfer_program, mirror_program, i2c_write_program)
@@ -556,3 +557,81 @@ async def test_i2c_clock_stretching(dut):
     assert target.transactions == [[0xA0, 0x99]]
     assert acks & 0b11 == 0
     assert longest >= 400, "the chip must have waited for the stretched clock"
+
+
+
+# ---------------------------------------------------------------- Layer 6
+async def capture_start(host, divider=0):
+    await host.select()
+    await host.write(ADDR_CAP_DIV, divider)
+    await host.write(ADDR_CAPTURE, 1)
+    await host.deselect()
+
+
+async def capture_read_all(host):
+    """Read every stored entry: returns (entries [(value, time)], overflow)."""
+    entries, overflow = [], 0
+    while True:
+        info = await host.read(ADDR_CAP_INFO)
+        overflow |= (info >> 4) & 1
+        if info & 0xF == 0:
+            return entries, overflow
+        t = await host.read(ADDR_CAP_TIME)          # also removes the entry
+        entries.append((info >> 8, t))
+
+
+@cocotb.test()
+async def test_capture_uart_edges(dut):
+    """Layer 6: capture records every change on ui_in[0] with a timestamp.
+    UART byte 0x0F = start 0, data 1111 0000, stop 1 -> edges 434, 1736, 1736
+    cycles apart, to the exact cycle."""
+    host = await start(dut)
+    host._set(0, 1)
+    await ClockCycles(dut.clk, 10)
+    await capture_start(host)
+    await ClockCycles(dut.clk, 100)
+    await uart_send_to_chip(dut, host, 0x0F)
+    entries, overflow = await capture_read_all(host)
+    dut._log.info(f"captured {[(hex(v), t) for v, t in entries]}")
+    assert not overflow
+    values = [v for v, _ in entries]
+    assert values == [1, 0, 1, 0, 1], "idle, start, bit0 rise, bit4 fall, stop rise"
+    times = [t for _, t in entries]
+    gaps = [b - a for a, b in zip(times[1:], times[2:])]
+    assert gaps == [BIT_CYCLES, 4 * BIT_CYCLES, 4 * BIT_CYCLES], f"gaps {gaps}"
+
+
+@cocotb.test()
+async def test_capture_overflow_and_divider(dut):
+    """0x55 makes 10 edges: only 8 entries fit, so overflow is set.
+    With CAP_DIV = 9 the timestamp ticks every 10 cycles: gaps of ~43.4 ticks."""
+    host = await start(dut)
+    host._set(0, 1)
+    await ClockCycles(dut.clk, 10)
+    await capture_start(host, divider=9)
+    await uart_send_to_chip(dut, host, 0x55)
+    entries, overflow = await capture_read_all(host)
+    dut._log.info(f"captured {[(hex(v), t) for v, t in entries]}, overflow={overflow}")
+    assert len(entries) == 8 and overflow == 1
+    gaps = [b - a for (_, a), (_, b) in zip(entries[1:], entries[2:])]
+    assert all(g in (43, 44) for g in gaps), f"gaps {gaps}"
+
+
+@cocotb.test()
+async def test_capture_own_i2c_bus(dut):
+    """The chip runs an I2C write AND records its own bus at the same time:
+    the first edges show START (SDA falls while SCL stays high), then SCL falls."""
+    host = await start(dut)
+    target = I2CTarget(dut, 0x50)
+    cocotb.start_soon(target.run())
+    await host.load_and_run(i2c_write_program(half_ticks=I2C_HALF))
+    await ClockCycles(dut.clk, 20)
+    await capture_start(host)
+    acks = await i2c_write(dut, host, [0x50 << 1])
+    assert acks & 1 == 0
+    entries, _ = await capture_read_all(host)
+    sda_scl = [((v >> 1) & 1, (v >> 2) & 1) for v, _ in entries]   # watch[1]=SDA, watch[2]=SCL
+    dut._log.info(f"(SDA, SCL) sequence: {sda_scl}")
+    assert sda_scl[:3] == [(1, 1), (0, 1), (0, 0)], "idle, START, first SCL low"
+    start_to_scl = entries[2][1] - entries[1][1]
+    assert start_to_scl == I2C_HALF + 2, f"START hold = {start_to_scl} cycles"  # SETP + WAIT(h-1) + LOOP

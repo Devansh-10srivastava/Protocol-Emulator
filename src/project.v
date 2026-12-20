@@ -13,6 +13,9 @@
  *   uio[7]      : load_miso  (chip -> host), always an output
  *   uio[6:0]    : protocol pins 8-14: always readable as inputs, and the
  *                 engine can pull each one low (open-drain, e.g. I2C)
+ *
+ * Blocks: loader (host port), engine (protocol engine), capture
+ * (timestamped logic analyzer on ui_in[0] + uio[6:0]).
  */
 
 `default_nettype none
@@ -53,6 +56,8 @@ module tt_um_devansh10_protoemu (
   wire [15:0] wr_data;
   wire [7:0]  rd_addr;
   wire [15:0] rd_data;
+  wire [15:0] eng_rd_data;
+  wire [15:0] cap_rd_data;
   wire        rd_done;
   wire        miso;
   wire [4:0]  pc;
@@ -87,11 +92,27 @@ module tt_um_devansh10_protoemu (
       .in_bus   (in_bus),
       .rd_addr  (rd_addr),
       .rd_done  (rd_done),
-      .rd_data  (rd_data),
+      .rd_data  (eng_rd_data),
       .pins_out (uo_out),
       .od_low   (od_low),
       .pc       (pc)
   );
+
+  // Timestamped capture of ui_in[0] and uio[6:0] (synchronized).
+  capture cap (
+      .clk     (clk),
+      .rst_n   (rst_n),
+      .watch   ({in_sync[11:5], in_sync[0]}),
+      .wr_en   (wr_en),
+      .wr_addr (wr_addr),
+      .wr_data (wr_data),
+      .rd_addr (rd_addr),
+      .rd_done (rd_done),
+      .rd_data (cap_rd_data)
+  );
+
+  // Each block returns 0 for addresses it doesn't own.
+  assign rd_data = eng_rd_data | cap_rd_data;
 
   // uio[7] = MISO, always driven. uio[6:0] = open-drain: when the engine
   // pulls a pin low, enable its output driver with value 0; otherwise the
