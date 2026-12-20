@@ -1,8 +1,9 @@
-# Instruction set and host interface (Layer 3)
+# Instruction set and host interface (Layer 4)
 
 ## Instructions
 16-bit instructions: `[15:12]` opcode, `[11:0]` argument.
-Every instruction takes exactly 1 tick, except `WAIT n` (1 + n ticks) and `PULL` (stalls while the mailbox is empty).
+Every instruction takes exactly 1 tick, except `WAIT n` (1 + n ticks), `PULL` (stalls while the mailbox is empty)
+and `WAITPIN` (stalls until the pin has the requested level).
 One tick = `divider + 1` clock cycles.
 
 | Op | Name | Argument | Action | Ticks |
@@ -16,6 +17,22 @@ One tick = `divider + 1` clock cycles.
 | 0x6 | DJNZ | `[4:0]` addr | Counter − 1; jump to addr if result ≠ 0 | 1 |
 | 0x7 | PULL | — | Shift register (OSR) = mailbox byte; stall until one is there | 1 (+ stall) |
 | 0x8 | OUT | `[2:0]` pin, `[3]` side_en, `[6:4]` side_pin, `[7]` side_val, `[8]` msb_first | pin = next OSR bit, shift OSR. If side_en, side_pin = side_val in the same tick | 1 |
+| 0x9 | IN | `[3:0]` input, `[4]` msb_first | Shift one input bit into the input shift register (ISR) | 1 |
+| 0xA | PUSH | — | RX mailbox = ISR for the host. Never stalls; sets overflow if the host hadn't read the previous byte | 1 |
+| 0xB | WAITPIN | `[3:0]` input, `[4]` level | Stall until input == level | 1 (+ stall) |
+| 0xC | JCOND | `[4:0]` addr, `[8:5]` input, `[9]` level | Go to addr if input == level, else next line | 1 |
+
+### Input index (IN, WAITPIN, JCOND)
+| Index | Source |
+|---|---|
+| 0–4 | `ui_in[0..4]` |
+| 5 | TX mailbox full (host has sent a byte) |
+| 6 | RX mailbox full (host hasn't read the last byte) |
+| 7 | constant 0 |
+| 8–14 | `uio[0..6]` |
+| 15 | constant 0 |
+
+Pin inputs pass through 2-flop synchronizers: the engine sees them 2 clock cycles late (a fixed, known delay).
 
 ### Example: UART TX, any byte from the host (10 lines, 434 ticks per bit)
 ```
@@ -31,18 +48,25 @@ One tick = `divider + 1` clock cycles.
 9: JMP  0
 ```
 
-### Example: SPI mode 0 controller, MSB first (12 lines)
+### Example: UART RX (9 lines)
+`WAITPIN` finds the start bit, `WAIT` moves to the middle of bit 0, then `IN` samples each bit; `PUSH` hands the
+byte to the host. See `uart_rx_program()` in `test/isa.py`.
+
+### Example: SPI mode 0 controller, MSB first (12 lines; 14 lines full duplex)
 `OUT` puts the data bit on MOSI and drives SCK low in the same tick (side-set); `SETP` raises SCK half a period later.
 See `spi_tx_program()` in `test/isa.py`.
 
-## Host loader (write-only, SPI-style)
+## Host port (SPI-style)
 | Pin | Signal |
 |---|---|
 | `ui_in[7]` | `load_cs_n` — low while the host sends frames |
-| `ui_in[6]` | `load_sck` — data taken on rising edge; keep ≤ clk/4 |
-| `ui_in[5]` | `load_mosi` — MSB first |
+| `ui_in[6]` | `load_sck` — rising edge; each half-period ≥ 6 clk cycles |
+| `ui_in[5]` | `load_mosi` — host → chip, MSB first |
+| `uio[7]` | `load_miso` — chip → host, MSB first (always an output) |
 
-Frame = 24 bits: 8-bit address + 16-bit data. Several frames per select.
+Frame = 24 bits: 8-bit address + 16 data bits. Several frames per select.
+Write frame (address < 0xC0): the host sends the data. Read frame (address ≥ 0xC0): the host sends zeros and
+samples MISO just before each of the last 16 SCK rising edges.
 The engine keeps running while the host talks to it.
 
 | Address | Register |
@@ -51,9 +75,10 @@ The engine keeps running while the host talks to it.
 | 0x80 | CONTROL: bit 0 = run. Any write restarts at line 0 |
 | 0x81 | DIVIDER: one tick every (value + 1) clocks |
 | 0x82 | MAILBOX: `[7:0]` = byte for the next `PULL` |
+| 0xC0 (read) | STATUS: `[0]` TX full, `[1]` RX full, `[2]` run, `[3]` RX overflow, `[12:8]` PC |
+| 0xC1 (read) | RX: `[7:0]` last pushed byte. Reading clears RX full and overflow |
 
 Load sequence: select → CONTROL = 0 (stop) → program lines → DIVIDER → CONTROL = 1 → deselect.
-Send data: select → MAILBOX = byte → deselect. One byte is buffered; the host must not write a new byte
-before the engine has pulled the previous one (status read-back comes in Layer 4).
+Send data: read STATUS until TX full = 0, then write MAILBOX. Receive data: read STATUS until RX full = 1, then read RX.
 
 After reset: program memory = all HALT, run = 0, outputs idle high.
