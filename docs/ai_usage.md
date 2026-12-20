@@ -10,3 +10,4 @@ Required by the competition rules. One row per AI-assisted change.
 | 2026-11-28 | Claude (claude.ai) | docs/info.md datasheet sections (PR #3) | Pending review | Fixed failing docs job |
 | 2026-12-17 | Claude (claude.ai) | Layer 1 mini engine (engine.v, ROM program, tests, isa.md) | Pending review | — |
 | 2026-12-17 | Claude (claude.ai) | Layer 2: loader, loadable program memory, clock divider, host-model tests, isa.py | Pending review | — |
+| 2026-12-20 | Claude (claude.ai) | Layer 3: SETP, LOOP/DJNZ, PULL/OUT + mailbox, side-set, write-protect while running; UART mailbox + SPI programs/tests | Pending review | Removed engine pause on host select (would disturb timing of mailbox writes) |

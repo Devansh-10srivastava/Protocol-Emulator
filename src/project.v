@@ -41,11 +41,13 @@ module tt_um_devansh10_protoemu (
       .wr_data   (wr_data)
   );
 
-  // The engine pauses while the chip is disabled or the host is loading.
+  // The engine pauses only when ena is low. Host writes never pause it:
+  // program writes are ignored while running, and mailbox writes are
+  // designed not to disturb engine timing.
   engine eng (
       .clk      (clk),
       .rst_n    (rst_n),
-      .enable   (ena & ~busy),
+      .enable   (ena),
       .wr_en    (wr_en),
       .wr_addr  (wr_addr),
       .wr_data  (wr_data),
@@ -56,6 +58,6 @@ module tt_um_devansh10_protoemu (
   assign uio_out = 8'd0;
   assign uio_oe  = 8'd0;
 
-  wire _unused = &{ui_in[4:0], uio_in, pc, 1'b0};
+  wire _unused = &{ui_in[4:0], uio_in, pc, busy, 1'b0};
 
 endmodule

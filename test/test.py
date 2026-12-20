@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2024 Tiny Tapeout
 # SPDX-License-Identifier: Apache-2.0
 #
-# Layer 2 tests: the host loads a program over the 3-wire loader
+# Layer 2+3 tests: the host loads a program over the 3-wire loader
 # (ui_in[7]=cs_n, ui_in[6]=sck, ui_in[5]=mosi), starts the engine, and a
 # UART receiver model on uo_out[0] checks what comes out.
 # All checks use top-level pins only, so they also run on the gate-level netlist.
@@ -10,7 +10,8 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles
 
-from isa import (ADDR_CONTROL, ADDR_DIVIDER, uart_tx_program)
+from isa import (ADDR_CONTROL, ADDR_DIVIDER, ADDR_MAILBOX, SET,
+                 uart_tx_program, uart_tx_mailbox_program, spi_tx_program)
 
 BIT_CYCLES = 434          # 50 MHz / 115200 baud
 CLK_PERIOD_NS = 20        # 50 MHz
@@ -56,10 +57,17 @@ class Host:
 
     async def load_and_run(self, program, divider=0):
         await self.select()
+        await self.write(ADDR_CONTROL, 0)         # stop (program writes need a stopped engine)
         for line, word in enumerate(program):
             await self.write(line, word)
         await self.write(ADDR_DIVIDER, divider)
         await self.write(ADDR_CONTROL, 1)         # run, from line 0
+        await self.deselect()
+
+    async def send_byte(self, byte):
+        """Put one byte in the mailbox for the next PULL."""
+        await self.select()
+        await self.write(ADDR_MAILBOX, byte)
         await self.deselect()
 
 
@@ -177,3 +185,83 @@ async def test_ena_low_freezes_engine(dut):
     rest = await wait_for_tx(dut, 1, 5000)
     total = 200 + rest
     assert total == BIT_CYCLES + 100, f"start bit lasted {total} cycles, expected {BIT_CYCLES + 100}"
+
+
+@cocotb.test()
+async def test_program_writes_ignored_while_running(dut):
+    """Safety: writing program memory while the engine runs has no effect.
+    The 'A' program keeps running even though the host tries to overwrite it."""
+    host = await start(dut)
+    await host.load_and_run(uart_tx_program(ord("A")))
+    await host.select()
+    for line in range(23):                       # try to replace every line ...
+        await host.write(line, SET(0x00))        # ... with "drive all pins low"
+    await host.deselect()
+    for _ in range(2):
+        assert await receive_byte(dut) == ord("A")
+
+
+@cocotb.test()
+async def test_mailbox_uart_sends_any_bytes(dut):
+    """Layer 3: a 10-line program sends whatever bytes the host puts in the mailbox."""
+    host = await start(dut)
+    prog = uart_tx_mailbox_program()
+    assert len(prog) == 10
+    await host.load_and_run(prog)
+    for ch in "Hi!":
+        await host.send_byte(ord(ch))
+        byte = await receive_byte(dut)
+        dut._log.info(f"mailbox UART received {chr(byte)!r}")
+        assert byte == ord(ch)
+
+
+@cocotb.test()
+async def test_mailbox_write_keeps_exact_timing(dut):
+    """The host writes the next byte while the current one is being sent.
+    Bit timing must stay exact: 'H' = 0x48 sends 0,0,0 for bits 0-2, so the line
+    stays low for start + 3 bits = 4 x 434 = 1736 cycles."""
+    host = await start(dut)
+    await host.load_and_run(uart_tx_mailbox_program())
+    await host.send_byte(ord("H"))
+    await wait_for_tx(dut, 0, 5000)              # start bit of 'H'
+    cocotb.start_soon(host.send_byte(ord("i")))  # host writes during transmission
+    low = await wait_for_tx(dut, 1, 5000)
+    assert low == 4 * BIT_CYCLES, f"line low for {low} cycles, expected {4 * BIT_CYCLES}"
+    await ClockCycles(dut.clk, 5 * BIT_CYCLES + BIT_CYCLES // 2)   # skip to the middle of 'H's stop bit
+    assert await receive_byte(dut) == ord("i")
+
+
+async def spi_device(dut, n_bytes, mosi=1, sck=2, cs=3):
+    """SPI device model (mode 0): samples MOSI on each SCK rising edge while CS is low."""
+    got = []
+    value, bits = 0, 0
+    prev_sck = (int(dut.uo_out.value) >> sck) & 1
+    while len(got) < n_bytes:
+        await ClockCycles(dut.clk, 1)
+        pins = int(dut.uo_out.value)
+        now_sck = (pins >> sck) & 1
+        if not (pins >> cs) & 1 and now_sck and not prev_sck:   # rising edge, selected
+            value = (value << 1) | ((pins >> mosi) & 1)         # MSB first
+            bits += 1
+            if bits == 8:
+                got.append(value)
+                value, bits = 0, 0
+        prev_sck = now_sck
+    return got
+
+
+@cocotb.test()
+async def test_spi_same_hardware(dut):
+    """Reprogrammability: the same hardware, loaded with a 12-line SPI program,
+    sends bytes MSB first with OUT + side-set on the clock pin."""
+    host = await start(dut)
+    await host.load_and_run(spi_tx_program())
+    device = cocotb.start_soon(spi_device(dut, 2))
+    await host.send_byte(0xA5)
+    await ClockCycles(dut.clk, 200)
+    await host.send_byte(0x3C)
+    got = await device
+    dut._log.info(f"SPI device received {[hex(b) for b in got]}")
+    assert got == [0xA5, 0x3C]
+    await ClockCycles(dut.clk, 50)
+    assert (int(dut.uo_out.value) >> 3) & 1 == 1, "CS must be released after the byte"
