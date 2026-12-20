@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2024 Tiny Tapeout
 # SPDX-License-Identifier: Apache-2.0
 #
-# Layer 2+3 tests: the host loads a program over the 3-wire loader
+# Layer 2-4 tests: the host loads a program over the 3-wire loader
 # (ui_in[7]=cs_n, ui_in[6]=sck, ui_in[5]=mosi), starts the engine, and a
 # UART receiver model on uo_out[0] checks what comes out.
 # All checks use top-level pins only, so they also run on the gate-level netlist.
@@ -10,14 +10,17 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles
 
-from isa import (ADDR_CONTROL, ADDR_DIVIDER, ADDR_MAILBOX, SET,
-                 uart_tx_program, uart_tx_mailbox_program, spi_tx_program)
+from isa import (ADDR_CONTROL, ADDR_DIVIDER, ADDR_MAILBOX, ADDR_STATUS, ADDR_RX, SET,
+                 uart_tx_program, uart_tx_mailbox_program, spi_tx_program,
+                 uart_rx_program, spi_xfer_program, mirror_program)
 
 BIT_CYCLES = 434          # 50 MHz / 115200 baud
 CLK_PERIOD_NS = 20        # 50 MHz
 
 CS_N, SCK, MOSI = 7, 6, 5
-HOST_HALF_PERIOD = 4      # host SCK half period in clk cycles (8x slower than clk)
+HOST_HALF_PERIOD = 4      # host SCK half period in clk cycles for writes
+HOST_READ_HALF = 6        # read frames: MISO needs a bit more time (see loader.v)
+MISO = 7                  # uio_out[7]
 
 
 # ---------------------------------------------------------------- host side
@@ -63,6 +66,24 @@ class Host:
         await self.write(ADDR_DIVIDER, divider)
         await self.write(ADDR_CONTROL, 1)         # run, from line 0
         await self.deselect()
+
+    async def read(self, addr):
+        """One read frame: send the 8-bit address, then sample 16 bits of MISO
+        just before each of the last 16 SCK rising edges."""
+        await self.select()
+        value = 0
+        for i in range(23, -1, -1):
+            bit = (addr >> (i - 16)) & 1 if i >= 16 else 0
+            self._set(MOSI, bit)
+            self._set(SCK, 0)
+            await ClockCycles(self.dut.clk, HOST_READ_HALF)
+            if i < 16:
+                value = (value << 1) | ((int(self.dut.uio_out.value) >> MISO) & 1)
+            self._set(SCK, 1)
+            await ClockCycles(self.dut.clk, HOST_READ_HALF)
+        self._set(SCK, 0)
+        await self.deselect()
+        return value
 
     async def send_byte(self, byte):
         """Put one byte in the mailbox for the next PULL."""
@@ -125,7 +146,7 @@ async def test_reset_state(dut):
     and nothing runs until the host starts the engine."""
     await start(dut)
     assert tx(dut) == 1
-    assert int(dut.uio_oe.value) == 0
+    assert int(dut.uio_oe.value) == 0x80, "only uio[7] (MISO) is an output"
     for _ in range(3000):
         await ClockCycles(dut.clk, 1)
         assert tx(dut) == 1, "engine must not run before the host starts it"
@@ -279,3 +300,120 @@ async def test_spi_same_hardware(dut):
     assert got == [0xA5, 0x3C]
     await ClockCycles(dut.clk, 50)
     assert (int(dut.uo_out.value) >> 3) & 1 == 1, "CS must be released after the byte"
+
+
+
+# ---------------------------------------------------------------- Layer 4
+async def uart_send_to_chip(dut, host, byte, pin=0, bit_cycles=BIT_CYCLES):
+    """Act as a UART transmitter driving ui_in[pin] (8N1, LSB first)."""
+    bits = [0] + [(byte >> i) & 1 for i in range(8)] + [1]
+    for b in bits:
+        host._set(pin, b)
+        await ClockCycles(dut.clk, bit_cycles)
+
+
+@cocotb.test()
+async def test_status_readback(dut):
+    """Host read frames: STATUS after reset is 0; writing the mailbox while
+    stopped sets 'TX full'; starting a program sets 'run'."""
+    host = await start(dut)
+    assert await host.read(ADDR_STATUS) == 0
+    await host.send_byte(0x42)
+    assert await host.read(ADDR_STATUS) & 0x1 == 1, "TX full after a mailbox write"
+    await host.load_and_run(mirror_program())
+    assert (await host.read(ADDR_STATUS) >> 2) & 1 == 1, "run bit set"
+
+
+@cocotb.test()
+async def test_jcond_mirror(dut):
+    """JCOND reads an input pin: a 5-line program copies ui_in[2] to uo_out[0]."""
+    host = await start(dut)
+    await host.load_and_run(mirror_program())
+    for level in (1, 0, 1, 1, 0):
+        host._set(2, level)
+        await ClockCycles(dut.clk, 10)     # 2 sync cycles + a few instructions
+        assert tx(dut) == level
+
+
+@cocotb.test()
+async def test_uart_rx(dut):
+    """Layer 4: a 9-line program receives UART bytes on ui_in[0] and pushes
+    each to the host, which polls STATUS and reads RX."""
+    host = await start(dut)
+    host._set(0, 1)                                  # RX line idles high
+    await host.load_and_run(uart_rx_program())
+    for ch in b"OK?":
+        await uart_send_to_chip(dut, host, ch)
+        for _ in range(20):                          # poll for RX full
+            if (await host.read(ADDR_STATUS)) & 0x2:
+                break
+        else:
+            raise AssertionError("RX never became full")
+        got = await host.read(ADDR_RX)
+        dut._log.info(f"chip received {chr(got)!r}")
+        assert got == ch
+    assert (await host.read(ADDR_STATUS)) & 0x2 == 0, "reading RX clears RX full"
+
+
+@cocotb.test()
+async def test_uart_rx_overflow_flag(dut):
+    """If the host doesn't read in time, the newer byte wins and overflow is flagged.
+    The engine itself never stalls on PUSH, so receive timing stays exact."""
+    host = await start(dut)
+    host._set(0, 1)
+    await host.load_and_run(uart_rx_program())
+    await uart_send_to_chip(dut, host, 0x11)
+    await uart_send_to_chip(dut, host, 0x22)
+    await ClockCycles(dut.clk, BIT_CYCLES)
+    status = await host.read(ADDR_STATUS)
+    assert status & 0x2 and status & 0x8, f"expected RX full + overflow, status=0x{status:04X}"
+    assert await host.read(ADDR_RX) == 0x22
+    assert (await host.read(ADDR_STATUS)) & 0xA == 0, "flags cleared by reading RX"
+
+
+async def spi_device_duplex(dut, host, replies, mosi=1, sck=2, cs=3, miso=1):
+    """SPI device (mode 0): samples MOSI on SCK rise, drives MISO (ui_in[miso])
+    MSB first, changing on SCK fall. Returns the bytes it received."""
+    got, value, bits = [], 0, 0
+    out_byte, out_bits = 0, 0
+    pins = int(dut.uo_out.value)
+    prev_sck, prev_cs = (pins >> sck) & 1, (pins >> cs) & 1
+    while len(got) < len(replies):
+        await ClockCycles(dut.clk, 1)
+        pins = int(dut.uo_out.value)
+        now_sck, now_cs = (pins >> sck) & 1, (pins >> cs) & 1
+        if prev_cs and not now_cs:                   # selected: present MSB
+            out_byte, out_bits = replies[len(got)], 0
+            host._set(miso, (out_byte >> 7) & 1)
+        if not now_cs and now_sck and not prev_sck:  # rising edge: sample MOSI
+            value = (value << 1) | ((pins >> mosi) & 1)
+            bits += 1
+            if bits == 8:
+                got.append(value)
+                value, bits = 0, 0
+        if not now_cs and prev_sck and not now_sck:  # falling edge: next MISO bit
+            out_bits += 1
+            if out_bits < 8:
+                host._set(miso, (out_byte >> (7 - out_bits)) & 1)
+        prev_sck, prev_cs = now_sck, now_cs
+    return got
+
+
+@cocotb.test()
+async def test_spi_full_duplex(dut):
+    """Layer 4: one 14-line program sends 0xA5, 0x3C on MOSI while reading the
+    device's replies 0x5A, 0xC3 on MISO (ui_in[1]); the host reads them back."""
+    host = await start(dut)
+    await host.load_and_run(spi_xfer_program())
+    device = cocotb.start_soon(spi_device_duplex(dut, host, [0x5A, 0xC3]))
+    replies = []
+    for b in (0xA5, 0x3C):
+        await host.send_byte(b)
+        for _ in range(20):
+            if (await host.read(ADDR_STATUS)) & 0x2:
+                break
+        replies.append(await host.read(ADDR_RX))
+    sent = await device
+    dut._log.info(f"device got {[hex(x) for x in sent]}, chip read {[hex(x) for x in replies]}")
+    assert sent == [0xA5, 0x3C]
+    assert replies == [0x5A, 0xC3]
