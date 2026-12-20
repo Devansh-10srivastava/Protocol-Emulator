@@ -10,6 +10,10 @@ OP = dict(HALT=0x0, SET=0x1, WAIT=0x2, JMP=0x3, SETP=0x4,
 ADDR_CONTROL = 0x80
 ADDR_DIVIDER = 0x81
 ADDR_MAILBOX = 0x82
+ADDR_CAPTURE = 0x83    # write: [0] enable; every write clears the capture buffer
+ADDR_CAP_DIV = 0x84    # write: timestamp counts once every (value + 1) clocks
+ADDR_CAP_INFO = 0xC2   # read: [3:0] entries, [4] overflow, [15:8] oldest value
+ADDR_CAP_TIME = 0xC3   # read: oldest timestamp, and remove that entry
 ADDR_STATUS = 0xC0     # read: [0] TX full, [1] RX full, [2] run, [3] RX overflow, [12:8] PC
 ADDR_RX = 0xC1         # read: [7:0] last pushed byte (clears RX full / overflow)
 PROGRAM_LINES = 32
