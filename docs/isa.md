@@ -1,4 +1,4 @@
-# Instruction set and host interface (Layer 5)
+# Instruction set and host interface (Layer 6)
 
 ## Instructions
 16-bit instructions: `[15:12]` opcode, `[11:0]` argument.
@@ -93,7 +93,21 @@ The engine keeps running while the host talks to it.
 | 0xC0 (read) | STATUS: `[0]` TX full, `[1]` RX full, `[2]` run, `[3]` RX overflow, `[12:8]` PC |
 | 0xC1 (read) | RX: `[7:0]` last pushed byte. Reading clears RX full and overflow |
 
+| 0x83 | CAPTURE: `[0]` enable. Every write clears the capture buffer, overflow and timestamp |
+| 0x84 | CAP_DIV: capture timestamp counts once every (value + 1) clocks |
+| 0xC2 (read) | CAP_INFO: `[3:0]` entries stored (0–8), `[4]` overflow, `[15:8]` value of the oldest entry |
+| 0xC3 (read) | CAP_TIME: timestamp of the oldest entry; reading it removes that entry |
+
 Load sequence: select → CONTROL = 0 (stop) → program lines → DIVIDER → CONTROL = 1 → deselect.
 Send data: read STATUS until TX full = 0, then write MAILBOX. Receive data: read STATUS until RX full = 1, then read RX.
 
 After reset: program memory = all HALT, run = 0, outputs idle high.
+
+## Timestamped capture (Layer 6)
+A small logic analyzer that runs alongside the engine. It watches 8 lines — `ui_in[0]` (bit 0) and `uio[0..6]`
+(bits 1–7) — and every time any of them changes, stores the new 8-bit value and a 16-bit timestamp in an
+8-entry buffer. The first entry after enabling is the starting value at time 0. When the buffer is full, further
+changes are dropped and overflow is set. Timestamps wrap at 65,536.
+
+Because the engine drives the same pins it watches, the chip can run a protocol and record the bus at the same time,
+including the other device's responses (I2C ACK, clock stretching), to the clock cycle.

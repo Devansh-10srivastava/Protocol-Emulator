@@ -12,7 +12,14 @@ Instructions: `SET`/`SETP` (drive pins), `WAIT n`, `JMP`, `LOOP`/`DJNZ` (loops),
 the host mailbox into a shift register), `OUT` (shift the next bit onto a pin, optionally toggling a
 second pin such as a clock in the same tick). UART and SPI are just different programs. See `docs/isa.md`.
 
-A host loads programs and sends data bytes over a 3-wire serial port on `ui_in[7:5]` (cs_n, sck, mosi).
+Inputs (`IN`, `WAITPIN`, `JCOND`) read `ui_in[4:0]` and `uio[6:0]`; `uio[6:0]` can also be pulled low as
+open-drain pins, so UART (TX/RX), SPI (full duplex) and I2C (with ACK and clock stretching) are all just programs.
+
+A timestamped capture unit records every change on `ui_in[0]` and `uio[6:0]` with a cycle-accurate timestamp,
+so the chip can also observe a bus, including while it is driving it.
+
+A host loads programs, sends and receives data bytes, and reads status and captures over a 4-wire SPI-style port:
+`ui_in[7:5]` (cs_n, sck, mosi) and `uio[7]` (miso).
 
 ## How to test
 
