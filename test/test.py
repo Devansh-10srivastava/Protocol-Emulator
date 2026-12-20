@@ -97,9 +97,15 @@ async def wait_for_tx(dut, level, max_cycles):
     raise AssertionError(f"tx never became {level} within {max_cycles} cycles")
 
 
-async def receive_byte(dut, bit_cycles=BIT_CYCLES):
-    """UART receiver: find the start bit, sample each bit in its middle."""
+async def receive_byte(dut, bit_cycles=BIT_CYCLES, min_idle=0):
+    """UART receiver: find the start bit, sample each bit in its middle.
+    min_idle: require the line to be high this many cycles before a start bit,
+    so a receiver that starts listening mid-byte can't lock onto a data edge."""
     await wait_for_tx(dut, 1, 20 * bit_cycles)
+    high = 0
+    while high < min_idle:
+        await ClockCycles(dut.clk, 1)
+        high = high + 1 if tx(dut) == 1 else 0
     await wait_for_tx(dut, 0, 20 * bit_cycles)
     await ClockCycles(dut.clk, bit_cycles // 2)
     assert tx(dut) == 0, "start bit must still be low in its middle"
@@ -198,7 +204,9 @@ async def test_program_writes_ignored_while_running(dut):
         await host.write(line, SET(0x00))        # ... with "drive all pins low"
     await host.deselect()
     for _ in range(2):
-        assert await receive_byte(dut) == ord("A")
+        # The engine kept running during the writes, so we may be mid-byte:
+        # sync on the idle gap (>= 2 bit times high) before the next start bit.
+        assert await receive_byte(dut, min_idle=2 * BIT_CYCLES) == ord("A")
 
 
 @cocotb.test()
@@ -209,8 +217,9 @@ async def test_mailbox_uart_sends_any_bytes(dut):
     assert len(prog) == 10
     await host.load_and_run(prog)
     for ch in "Hi!":
-        await host.send_byte(ord(ch))
-        byte = await receive_byte(dut)
+        rx = cocotb.start_soon(receive_byte(dut))   # listen BEFORE sending: the start
+        await host.send_byte(ord(ch))               # bit begins as soon as the byte lands
+        byte = await rx
         dut._log.info(f"mailbox UART received {chr(byte)!r}")
         assert byte == ord(ch)
 
@@ -222,10 +231,15 @@ async def test_mailbox_write_keeps_exact_timing(dut):
     stays low for start + 3 bits = 4 x 434 = 1736 cycles."""
     host = await start(dut)
     await host.load_and_run(uart_tx_mailbox_program())
+
+    async def measure_low():
+        await wait_for_tx(dut, 0, 20000)          # start bit of 'H'
+        return await wait_for_tx(dut, 1, 5000)
+
+    meas = cocotb.start_soon(measure_low())        # listen before sending
     await host.send_byte(ord("H"))
-    await wait_for_tx(dut, 0, 5000)              # start bit of 'H'
-    cocotb.start_soon(host.send_byte(ord("i")))  # host writes during transmission
-    low = await wait_for_tx(dut, 1, 5000)
+    await host.send_byte(ord("i"))                 # written while 'H' is being sent
+    low = await meas
     assert low == 4 * BIT_CYCLES, f"line low for {low} cycles, expected {4 * BIT_CYCLES}"
     await ClockCycles(dut.clk, 5 * BIT_CYCLES + BIT_CYCLES // 2)   # skip to the middle of 'H's stop bit
     assert await receive_byte(dut) == ord("i")
