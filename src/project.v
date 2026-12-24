@@ -60,7 +60,7 @@ module tt_um_devansh10_protoemu (
   wire [15:0] cap_rd_data;
   wire        rd_done;
   wire        miso;
-  wire [4:0]  pc;
+  wire [5:0]  pc;
   wire [6:0]  od_low;
 
   loader ld (

@@ -1,4 +1,4 @@
-# Instruction set and host interface (Layer 6)
+# Instruction set and host interface (Layer 6 + headroom: 64-line program, 32-entry capture)
 
 ## Instructions
 16-bit instructions: `[15:12]` opcode, `[11:0]` argument.
@@ -11,16 +11,16 @@ One tick = `divider + 1` clock cycles.
 | 0x0 | HALT | — | Stay on this line | forever |
 | 0x1 | SET | `[7:0]` value | Drive all 8 output pins | 1 |
 | 0x2 | WAIT | `[11:0]` n | Hold n extra ticks (PC frozen) | 1 + n |
-| 0x3 | JMP | `[4:0]` addr | Go to line addr | 1 |
+| 0x3 | JMP | `[5:0]` addr | Go to line addr | 1 |
 | 0x4 | SETP | `[3:0]` pin, `[4]` value | Drive one pin, others unchanged | 1 |
 | 0x5 | LOOP | `[7:0]` n | Loop counter = n (0 = 256) | 1 |
-| 0x6 | DJNZ | `[4:0]` addr | Counter − 1; jump to addr if result ≠ 0 | 1 |
+| 0x6 | DJNZ | `[5:0]` addr | Counter − 1; jump to addr if result ≠ 0 | 1 |
 | 0x7 | PULL | — | Shift register (OSR) = mailbox byte; stall until one is there | 1 (+ stall) |
 | 0x8 | OUT | `[3:0]` pin, `[7:4]` side_pin, `[8]` side_en, `[9]` side_val, `[10]` msb_first | pin = next OSR bit, shift OSR. If side_en, side_pin = side_val in the same tick | 1 |
 | 0x9 | IN | `[3:0]` input, `[4]` msb_first | Shift one input bit into the input shift register (ISR) | 1 |
 | 0xA | PUSH | — | RX mailbox = ISR for the host. Never stalls; sets overflow if the host hadn't read the previous byte | 1 |
 | 0xB | WAITPIN | `[3:0]` input, `[4]` level | Stall until input == level | 1 (+ stall) |
-| 0xC | JCOND | `[4:0]` addr, `[8:5]` input, `[9]` level | Go to addr if input == level, else next line | 1 |
+| 0xC | JCOND | `[5:0]` addr, `[9:6]` input, `[10]` level | Go to addr if input == level, else next line | 1 |
 
 ### Output pin index (SET is uo_out only; SETP, OUT, side-set use this index)
 | Index | Pin | Type | Value 0 | Value 1 |
@@ -86,16 +86,16 @@ The engine keeps running while the host talks to it.
 
 | Address | Register |
 |---|---|
-| 0x00–0x1F | Program memory, lines 0–31 (writes ignored while running) |
+| 0x00–0x3F | Program memory, lines 0–63 (writes ignored while running) |
 | 0x80 | CONTROL: bit 0 = run. Any write restarts at line 0 |
 | 0x81 | DIVIDER: one tick every (value + 1) clocks |
 | 0x82 | MAILBOX: `[7:0]` = byte for the next `PULL` |
-| 0xC0 (read) | STATUS: `[0]` TX full, `[1]` RX full, `[2]` run, `[3]` RX overflow, `[12:8]` PC |
+| 0xC0 (read) | STATUS: `[0]` TX full, `[1]` RX full, `[2]` run, `[3]` RX overflow, `[13:8]` PC |
 | 0xC1 (read) | RX: `[7:0]` last pushed byte. Reading clears RX full and overflow |
 
 | 0x83 | CAPTURE: `[0]` enable. Every write clears the capture buffer, overflow and timestamp |
 | 0x84 | CAP_DIV: capture timestamp counts once every (value + 1) clocks |
-| 0xC2 (read) | CAP_INFO: `[3:0]` entries stored (0–8), `[4]` overflow, `[15:8]` value of the oldest entry |
+| 0xC2 (read) | CAP_INFO: `[5:0]` entries stored (0–32), `[6]` overflow, `[15:8]` value of the oldest entry |
 | 0xC3 (read) | CAP_TIME: timestamp of the oldest entry; reading it removes that entry |
 
 Load sequence: select → CONTROL = 0 (stop) → program lines → DIVIDER → CONTROL = 1 → deselect.
@@ -106,7 +106,7 @@ After reset: program memory = all HALT, run = 0, outputs idle high.
 ## Timestamped capture (Layer 6)
 A small logic analyzer that runs alongside the engine. It watches 8 lines — `ui_in[0]` (bit 0) and `uio[0..6]`
 (bits 1–7) — and every time any of them changes, stores the new 8-bit value and a 16-bit timestamp in an
-8-entry buffer. The first entry after enabling is the starting value at time 0. When the buffer is full, further
+32-entry buffer. The first entry after enabling is the starting value at time 0. When the buffer is full, further
 changes are dropped and overflow is set. Timestamps wrap at 65,536.
 
 Because the engine drives the same pins it watches, the chip can run a protocol and record the bus at the same time,

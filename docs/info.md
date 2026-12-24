@@ -5,7 +5,7 @@ Project datasheet. Updated as the design evolves.
 ## How it works
 
 A small programmable protocol engine. A program counter (PC) steps through a list of 16-bit
-instructions in program memory (32 lines); a decoder executes each one. Every instruction takes an exact
+instructions in program memory (64 lines); a decoder executes each one. Every instruction takes an exact
 number of ticks, and a programmable clock divider sets the tick length, so pin timing is cycle-exact.
 
 Instructions: `SET`/`SETP` (drive pins), `WAIT n`, `JMP`, `LOOP`/`DJNZ` (loops), `PULL` (take a byte from

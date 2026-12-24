@@ -12,6 +12,7 @@
  *            host read-back of STATUS and RX.
  *   Layer 5: open-drain pins uio[0..6] (pull low or release) for I2C;
  *            pin index widened to 4 bits so SETP/OUT reach them.
+ *   Headroom: program memory 64 lines (6-bit PC and jump addresses).
  *
  * Instruction format (16 bits):  [15:12] opcode   [11:0] argument
  *
@@ -19,10 +20,10 @@
  *  0x0  HALT  -                                          stay on this line                         forever
  *  0x1  SET   [7:0] value                                drive all 8 output pins                   1
  *  0x2  WAIT  [11:0] n                                   hold n extra ticks                        1 + n
- *  0x3  JMP   [4:0] addr                                 go to line addr                           1
+ *  0x3  JMP   [5:0] addr                                 go to line addr                           1
  *  0x4  SETP  [3:0] pin, [4] value                       drive ONE pin, others unchanged           1
  *  0x5  LOOP  [7:0] n                                    loop counter = n                          1
- *  0x6  DJNZ  [4:0] addr                                 counter - 1; if result != 0 go to addr    1
+ *  0x6  DJNZ  [5:0] addr                                 counter - 1; if result != 0 go to addr    1
  *  0x7  PULL  -                                          OSR = mailbox byte; stall until one       1 (+ stall)
  *                                                        is available
  *  0x8  OUT   [3:0] pin, [7:4] side_pin, [8] side_en,    pin = next OSR bit, shift OSR;            1
@@ -32,7 +33,7 @@
  *  0xA  PUSH  -                                          RX mailbox = ISR (never stalls; sets      1
  *                                                        overflow if the host hadn't read it)
  *  0xB  WAITPIN [3:0] input, [4] level                   stall until input == level                1 (+ stall)
- *  0xC  JCOND [4:0] addr, [8:5] input, [9] level          go to addr if input == level, else next   1
+ *  0xC  JCOND [5:0] addr, [9:6] input, [10] level         go to addr if input == level, else next   1
  *
  * Output pins (index for SETP / OUT / side-set):
  *   0-7  uo_out[0..7], push-pull: value 0 = drive low, 1 = drive high
@@ -47,14 +48,14 @@
  * One tick = (divider + 1) clock cycles. Every instruction has an exact duration.
  *
  * Host-writable addresses (through the loader):
- *   0x00-0x1F  program memory (ignored while running: stop first)
+ *   0x00-0x3F  program memory, 64 lines (ignored while running: stop first)
  *   0x80       CONTROL: bit0 = run. Any write restarts at line 0.
  *   0x81       DIVIDER: one tick every (value + 1) clocks
  *   0x82       MAILBOX: [7:0] = byte for the next PULL
  *
  * Host-readable addresses (read frames):
  *   0xC0       STATUS: [0] TX mailbox full, [1] RX full, [2] run,
- *                      [3] RX overflow, [12:8] PC
+ *                      [3] RX overflow, [13:8] PC
  *   0xC1       RX: [7:0] last pushed byte. Reading it clears RX full and overflow.
  */
 
@@ -73,7 +74,7 @@ module engine (
     output reg  [15:0] rd_data,
     output reg  [7:0]  pins_out,
     output reg  [6:0]  od_low,    // open-drain uio[6:0]: 1 = pull low, 0 = released
-    output reg  [4:0]  pc
+    output reg  [5:0]  pc
 );
 
   localparam OP_HALT = 4'h0;
@@ -99,21 +100,21 @@ module engine (
   reg run;
 
   // ---------------------------------------------------------------
-  // Program memory: 32 lines x 16 bits, flip-flops, reset to HALT.
+  // Program memory: 64 lines x 16 bits, flip-flops, reset to HALT.
   // Writes are only accepted while the engine is stopped, so a running
   // program can never be half-overwritten.
   // ---------------------------------------------------------------
-  reg [15:0] mem [0:31];
+  reg [15:0] mem [0:63];
   integer i;
 
   wire mem_write = wr_en & ~wr_addr[7] & ~run;
 
   always @(posedge clk) begin
     if (!rst_n) begin
-      for (i = 0; i < 32; i = i + 1)
+      for (i = 0; i < 64; i = i + 1)
         mem[i] <= 16'h0000;
     end else if (mem_write) begin
-      mem[wr_addr[4:0]] <= wr_data;
+      mem[wr_addr[5:0]] <= wr_data;
     end
   end
 
@@ -166,7 +167,7 @@ module engine (
 
   wire in_bit_in  = inputs[arg[3:0]];   // IN / WAITPIN input
   wire out_bit    = arg[10] ? osr[7] : osr[0];   // next OUT bit
-  wire in_bit_jc  = inputs[arg[8:5]];   // JCOND input
+  wire in_bit_jc  = inputs[arg[9:6]];   // JCOND input
 
   // ---------------------------------------------------------------
   // RX mailbox: engine -> host, one byte + "full" + "overflow".
@@ -198,7 +199,7 @@ module engine (
   // Host read-back
   always @(*) begin
     case (rd_addr)
-      ADDR_STATUS: rd_data = {3'b000, pc, 4'b0000, rx_overflow, run, rx_full, mbox_full};
+      ADDR_STATUS: rd_data = {2'b00, pc, 4'b0000, rx_overflow, run, rx_full, mbox_full};
       ADDR_RX:     rd_data = {8'h00, rx_mbox};
       default:     rd_data = 16'h0000;
     endcase
@@ -212,7 +213,7 @@ module engine (
       run      <= 1'b0;
       div      <= 16'd0;
       div_cnt  <= 16'd0;
-      pc       <= 5'd0;
+      pc       <= 6'd0;
       wait_cnt <= 12'd0;
       loop_cnt <= 8'd0;
       osr      <= 8'd0;
@@ -221,7 +222,7 @@ module engine (
       od_low   <= 7'd0;               // open-drain pins released
     end else if (wr_en && wr_addr == ADDR_CONTROL) begin
       run      <= wr_data[0];         // start / stop, always from line 0
-      pc       <= 5'd0;
+      pc       <= 6'd0;
       wait_cnt <= 12'd0;
       div_cnt  <= 16'd0;
     end else if (wr_en && wr_addr == ADDR_DIVIDER) begin
@@ -234,44 +235,44 @@ module engine (
         if (wait_cnt != 12'd0) begin
           wait_cnt <= wait_cnt - 12'd1;
           if (wait_cnt == 12'd1)
-            pc <= pc + 5'd1;
+            pc <= pc + 6'd1;
         end else begin
           case (opcode)
             OP_SET: begin
               pins_out <= arg[7:0];
-              pc       <= pc + 5'd1;
+              pc       <= pc + 6'd1;
             end
             OP_WAIT: begin
               if (arg == 12'd0)
-                pc <= pc + 5'd1;
+                pc <= pc + 6'd1;
               else
                 wait_cnt <= arg;
             end
             OP_JMP: begin
-              pc <= arg[4:0];
+              pc <= arg[5:0];
             end
             OP_SETP: begin
               if (!arg[3])
                 pins_out[arg[2:0]] <= arg[4];
               else if (arg[2:0] != 3'd7)
                 od_low[arg[2:0]] <= ~arg[4];
-              pc <= pc + 5'd1;
+              pc <= pc + 6'd1;
             end
             OP_LOOP: begin
               loop_cnt <= arg[7:0];
-              pc       <= pc + 5'd1;
+              pc       <= pc + 6'd1;
             end
             OP_DJNZ: begin
               loop_cnt <= loop_cnt - 8'd1;
               if (loop_cnt != 8'd1)
-                pc <= arg[4:0];       // more rounds to go
+                pc <= arg[5:0];       // more rounds to go
               else
-                pc <= pc + 5'd1;      // counter reached 0: fall through
+                pc <= pc + 6'd1;      // counter reached 0: fall through
             end
             OP_PULL: begin
               if (mbox_full) begin
                 osr <= mbox;
-                pc  <= pc + 5'd1;
+                pc  <= pc + 6'd1;
               end                     // else: stall on this line
             end
             OP_OUT: begin
@@ -290,27 +291,27 @@ module engine (
                 else if (arg[6:4] != 3'd7)
                   od_low[arg[6:4]] <= ~arg[9];
               end
-              pc <= pc + 5'd1;
+              pc <= pc + 6'd1;
             end
             OP_IN: begin
               if (arg[4])             // MSB first: new bit enters at the bottom
                 isr <= {isr[6:0], in_bit_in};
               else                    // LSB first (UART): new bit enters at the top
                 isr <= {in_bit_in, isr[7:1]};
-              pc <= pc + 5'd1;
+              pc <= pc + 6'd1;
             end
             OP_PUSH: begin
-              pc <= pc + 5'd1;        // the RX mailbox block does the copy
+              pc <= pc + 6'd1;        // the RX mailbox block does the copy
             end
             OP_WPIN: begin
               if (in_bit_in == arg[4])
-                pc <= pc + 5'd1;      // else: stall on this line
+                pc <= pc + 6'd1;      // else: stall on this line
             end
             OP_JCND: begin
-              if (in_bit_jc == arg[9])
-                pc <= arg[4:0];
+              if (in_bit_jc == arg[10])
+                pc <= arg[5:0];
               else
-                pc <= pc + 5'd1;
+                pc <= pc + 6'd1;
             end
             default: begin
               pc <= pc;               // HALT / unused opcodes
