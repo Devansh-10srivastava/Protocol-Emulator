@@ -10,7 +10,7 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles
 
-from isa import (ADDR_CONTROL, ADDR_DIVIDER, ADDR_MAILBOX, ADDR_STATUS, ADDR_RX, SET,
+from isa import (CAPTURE_DEPTH, JMP, JCOND, UI, ADDR_CONTROL, ADDR_DIVIDER, ADDR_MAILBOX, ADDR_STATUS, ADDR_RX, SET,
                  ADDR_CAPTURE, ADDR_CAP_DIV, ADDR_CAP_INFO, ADDR_CAP_TIME,
                  SETP, WAIT, HALT, UIO,
                  uart_tx_program, uart_tx_mailbox_program, spi_tx_program,
@@ -573,8 +573,8 @@ async def capture_read_all(host):
     entries, overflow = [], 0
     while True:
         info = await host.read(ADDR_CAP_INFO)
-        overflow |= (info >> 4) & 1
-        if info & 0xF == 0:
+        overflow |= (info >> 6) & 1
+        if info & 0x3F == 0:
             return entries, overflow
         t = await host.read(ADDR_CAP_TIME)          # also removes the entry
         entries.append((info >> 8, t))
@@ -603,18 +603,20 @@ async def test_capture_uart_edges(dut):
 
 @cocotb.test()
 async def test_capture_overflow_and_divider(dut):
-    """0x55 makes 10 edges: only 8 entries fit, so overflow is set.
-    With CAP_DIV = 9 the timestamp ticks every 10 cycles: gaps of ~43.4 ticks."""
+    """Four 0x55 bytes make 40 edges: only 32 entries fit (incl. the starting
+    value), so overflow is set. With CAP_DIV = 9 the timestamp ticks every
+    10 cycles: gaps of ~43.4 ticks."""
     host = await start(dut)
     host._set(0, 1)
     await ClockCycles(dut.clk, 10)
     await capture_start(host, divider=9)
-    await uart_send_to_chip(dut, host, 0x55)
+    for _ in range(4):
+        await uart_send_to_chip(dut, host, 0x55)
     entries, overflow = await capture_read_all(host)
-    dut._log.info(f"captured {[(hex(v), t) for v, t in entries]}, overflow={overflow}")
-    assert len(entries) == 8 and overflow == 1
+    dut._log.info(f"captured {len(entries)} entries, overflow={overflow}")
+    assert len(entries) == CAPTURE_DEPTH and overflow == 1
     gaps = [b - a for (_, a), (_, b) in zip(entries[1:], entries[2:])]
-    assert all(g in (43, 44) for g in gaps), f"gaps {gaps}"
+    assert all(g in (43, 44) for g in gaps[:9]), f"gaps {gaps[:9]}"   # within the first byte
 
 
 @cocotb.test()
@@ -635,3 +637,26 @@ async def test_capture_own_i2c_bus(dut):
     assert sda_scl[:3] == [(1, 1), (0, 1), (0, 0)], "idle, START, first SCL low"
     start_to_scl = entries[2][1] - entries[1][1]
     assert start_to_scl == I2C_HALF + 2, f"START hold = {start_to_scl} cycles"  # SETP + WAIT(h-1) + LOOP
+
+
+
+# ---------------------------------------------------------------- headroom
+@cocotb.test()
+async def test_program_uses_lines_above_32(dut):
+    """64-line program memory: JMP and JCOND reach lines 40-44 (6-bit addresses).
+    The mirror program lives at line 40; line 0 jumps there."""
+    host = await start(dut)
+    prog = [JMP(40)] + [HALT()] * 39 + [
+        JCOND(43, UI(2), 1),          # 40
+        SETP(0, 0),                   # 41
+        JMP(40),                      # 42
+        SETP(0, 1),                   # 43
+        JMP(40),                      # 44
+    ]
+    await host.load_and_run(prog)
+    for level in (1, 0, 1):
+        host._set(2, level)
+        await ClockCycles(dut.clk, 10)
+        assert tx(dut) == level
+    pc = (await host.read(ADDR_STATUS) >> 8) & 0x3F
+    assert 40 <= pc <= 44, f"PC = {pc}, expected 40-44"

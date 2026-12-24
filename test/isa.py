@@ -12,11 +12,11 @@ ADDR_DIVIDER = 0x81
 ADDR_MAILBOX = 0x82
 ADDR_CAPTURE = 0x83    # write: [0] enable; every write clears the capture buffer
 ADDR_CAP_DIV = 0x84    # write: timestamp counts once every (value + 1) clocks
-ADDR_CAP_INFO = 0xC2   # read: [3:0] entries, [4] overflow, [15:8] oldest value
+ADDR_CAP_INFO = 0xC2   # read: [5:0] entries (0-32), [6] overflow, [15:8] oldest value
 ADDR_CAP_TIME = 0xC3   # read: oldest timestamp, and remove that entry
-ADDR_STATUS = 0xC0     # read: [0] TX full, [1] RX full, [2] run, [3] RX overflow, [12:8] PC
+ADDR_STATUS = 0xC0     # read: [0] TX full, [1] RX full, [2] run, [3] RX overflow, [13:8] PC
 ADDR_RX = 0xC1         # read: [7:0] last pushed byte (clears RX full / overflow)
-PROGRAM_LINES = 32
+PROGRAM_LINES = 64
 
 # Input indexes for IN / WAITPIN / JCOND
 def UI(n):             # ui_in[0..4]
@@ -112,7 +112,7 @@ def WAITPIN(src, level):
 def JCOND(addr, src, level):
     """Go to addr if input `src` == level, else continue."""
     assert 0 <= addr < PROGRAM_LINES and 0 <= src <= 15 and level in (0, 1)
-    return _enc("JCOND", (level << 9) | (src << 5) | addr)
+    return _enc("JCOND", (level << 10) | (src << 6) | addr)
 
 
 # ------------------------------------------------------------------ programs
@@ -260,3 +260,6 @@ def i2c_write_program(sda=UIO(0), scl=UIO(1), half_ticks=20):
         SETP(sda, 1),                 # 29
         JMP(0),                       # 30
     ]
+
+
+CAPTURE_DEPTH = 32
