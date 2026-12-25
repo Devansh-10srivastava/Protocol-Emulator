@@ -14,16 +14,19 @@ ADDR_CAPTURE = 0x83    # write: [0] enable; every write clears the capture buffe
 ADDR_CAP_DIV = 0x84    # write: timestamp counts once every (value + 1) clocks
 ADDR_CAP_INFO = 0xC2   # read: [5:0] entries (0-32), [6] overflow, [15:8] oldest value
 ADDR_CAP_TIME = 0xC3   # read: oldest timestamp, and remove that entry
-ADDR_STATUS = 0xC0     # read: [0] TX full, [1] RX full, [2] run, [3] RX overflow, [13:8] PC
-ADDR_RX = 0xC1         # read: [7:0] last pushed byte (clears RX full / overflow)
+ADDR_STATUS = 0xC0     # read: [0] TX FIFO full, [1] RX data available, [2] run, [3] RX overflow,
+                       #       [4] TX overflow, [5] program write dropped, [13:8] PC
+ADDR_RX = 0xC1         # read: [7:0] oldest received byte (removes it from the RX FIFO)
+ADDR_LEVELS = 0xC4     # read: [2:0] bytes in TX FIFO, [6:4] bytes in RX FIFO
+FIFO_DEPTH = 4
 PROGRAM_LINES = 64
 
 # Input indexes for IN / WAITPIN / JCOND
 def UI(n):             # ui_in[0..4]
     assert 0 <= n <= 4
     return n
-TX_FULL = 5            # host has put a byte in the mailbox
-RX_FULL = 6            # host hasn't read the last pushed byte yet
+TX_READY = 5           # TX FIFO has at least one byte from the host
+RX_FULL = 6            # RX FIFO is full (a PUSH now would drop the byte)
 def UIO(n):            # uio[0..6] (same index for input and open-drain output)
     assert 0 <= n <= 6
     return 8 + n
@@ -224,7 +227,7 @@ def i2c_write_program(sda=UIO(0), scl=UIO(1), half_ticks=20):
     """Layer 5: I2C controller write (31 lines). Open-drain SDA/SCL on uio[0]/uio[1].
     Host puts the address byte, then data bytes, in the mailbox. The program sends
     START, each byte MSB first, reads the ACK bit, keeps going while the host has
-    queued another byte (JCOND on TX_FULL), then pushes the ACK bits (0 = ACK,
+    queued another byte (JCOND on TX_READY), then pushes the ACK bits (0 = ACK,
     last byte in bit 0) and sends STOP. WAITPIN on SCL supports clock stretching."""
     h = half_ticks
     return [
@@ -246,7 +249,7 @@ def i2c_write_program(sda=UIO(0), scl=UIO(1), half_ticks=20):
         WAITPIN(scl, 1),              # 15
         IN(sda, msb_first=True),      # 16: ACK bit (0 = ACK)
         WAIT(h - 3),                  # 17
-        JCOND(21, TX_FULL, 1),        # 18: another byte queued?
+        JCOND(21, TX_READY, 1),       # 18: another byte queued?
         SETP(scl, 0),                 # 19
         JMP(24),                      # 20: no: finish
         SETP(scl, 0),                 # 21: yes:
