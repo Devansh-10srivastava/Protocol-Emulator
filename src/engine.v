@@ -13,6 +13,8 @@
  *   Layer 5: open-drain pins uio[0..6] (pull low or release) for I2C;
  *            pin index widened to 4 bits so SETP/OUT reach them.
  *   Headroom: program memory 64 lines (6-bit PC and jump addresses).
+ *   FIFOs: 4-byte TX and RX FIFOs replace the 1-byte mailboxes;
+ *          program-write-dropped flag.
  *
  * Instruction format (16 bits):  [15:12] opcode   [11:0] argument
  *
@@ -24,14 +26,14 @@
  *  0x4  SETP  [3:0] pin, [4] value                       drive ONE pin, others unchanged           1
  *  0x5  LOOP  [7:0] n                                    loop counter = n                          1
  *  0x6  DJNZ  [5:0] addr                                 counter - 1; if result != 0 go to addr    1
- *  0x7  PULL  -                                          OSR = mailbox byte; stall until one       1 (+ stall)
+ *  0x7  PULL  -                                          OSR = next TX FIFO byte; stall until one  1 (+ stall)
  *                                                        is available
  *  0x8  OUT   [3:0] pin, [7:4] side_pin, [8] side_en,    pin = next OSR bit, shift OSR;            1
  *             [9] side_val, [10] msb_first               if side_en: side_pin = side_val in the
  *                                                        SAME tick (e.g. a clock pin)
  *  0x9  IN    [3:0] input, [4] msb_first                 shift one input bit into the ISR          1
- *  0xA  PUSH  -                                          RX mailbox = ISR (never stalls; sets      1
- *                                                        overflow if the host hadn't read it)
+ *  0xA  PUSH  -                                          ISR -> RX FIFO (never stalls; if full,    1
+ *                                                        the byte is dropped + RX overflow set)
  *  0xB  WAITPIN [3:0] input, [4] level                   stall until input == level                1 (+ stall)
  *  0xC  JCOND [5:0] addr, [9:6] input, [10] level         go to addr if input == level, else next   1
  *
@@ -42,21 +44,25 @@
  *        pulls it low). Index 15: no pin.
  *
  * Inputs (index for IN / WAITPIN / JCOND), all synchronized (2-cycle delay):
- *   0-4  ui_in[0..4]      5  TX mailbox full     6  RX mailbox full
+ *   0-4  ui_in[0..4]      5  TX FIFO has data    6  RX FIFO full
  *   7    constant 0       8-15 in_bus[15:8] (uio pins, from the top level)
  *
  * One tick = (divider + 1) clock cycles. Every instruction has an exact duration.
  *
  * Host-writable addresses (through the loader):
  *   0x00-0x3F  program memory, 64 lines (ignored while running: stop first)
- *   0x80       CONTROL: bit0 = run. Any write restarts at line 0.
+ *   0x80       CONTROL: bit0 = run. Any write restarts at line 0 and clears
+ *              both FIFOs and the error flags.
  *   0x81       DIVIDER: one tick every (value + 1) clocks
- *   0x82       MAILBOX: [7:0] = byte for the next PULL
+ *   0x82       MAILBOX: [7:0] = byte into the 4-byte TX FIFO (for PULL)
  *
  * Host-readable addresses (read frames):
- *   0xC0       STATUS: [0] TX mailbox full, [1] RX full, [2] run,
- *                      [3] RX overflow, [13:8] PC
- *   0xC1       RX: [7:0] last pushed byte. Reading it clears RX full and overflow.
+ *   0xC0       STATUS: [0] TX FIFO full, [1] RX data available, [2] run,
+ *                      [3] RX overflow, [4] TX overflow, [5] program write
+ *                      dropped (written while running), [13:8] PC
+ *   0xC1       RX: [7:0] oldest received byte. Reading it removes it.
+ *   0xC4       LEVELS: [2:0] bytes in TX FIFO, [6:4] bytes in RX FIFO
+ *   (error flags are cleared by any CONTROL write)
  */
 
 `default_nettype none
@@ -96,6 +102,7 @@ module engine (
   localparam ADDR_MAILBOX = 8'h82;
   localparam ADDR_STATUS  = 8'hC0;
   localparam ADDR_RX      = 8'hC1;
+  localparam ADDR_LEVELS  = 8'hC4;
 
   reg run;
 
@@ -136,71 +143,121 @@ module engine (
   wire tick   = active & (div_cnt == div);
 
   // ---------------------------------------------------------------
-  // Mailbox: host -> engine, one byte + "full" flag.
-  // Kept in its own block so a host write never steals an engine tick:
-  // the engine keeps exact timing while the host sends the next byte.
+  // TX FIFO (host -> engine), 4 bytes. Filled by MAILBOX writes, emptied
+  // by PULL. Kept in its own block so a host write never steals an engine
+  // tick: the engine keeps exact timing while the host sends more bytes.
   // ---------------------------------------------------------------
-  reg [7:0] mbox;
-  reg       mbox_full;
+  wire ctrl_write = wr_en & (wr_addr == ADDR_CONTROL);   // also clears FIFOs + flags
 
-  wire mbox_write = wr_en & (wr_addr == ADDR_MAILBOX);
-  wire pull_fire  = tick & (wait_cnt == 12'd0) & (opcode == OP_PULL) & mbox_full;
+  reg [7:0] txq [0:3];
+  reg [1:0] tx_wp, tx_rp;
+  reg [2:0] tx_cnt;              // 0..4 bytes waiting
+  reg       tx_overflow;         // host wrote while the FIFO was full (byte dropped)
+
+  wire       tx_avail   = (tx_cnt != 3'd0);
+  wire       tx_full    = (tx_cnt == 3'd4);
+  wire [7:0] tx_head    = txq[tx_rp];
+  wire       mbox_write = wr_en & (wr_addr == ADDR_MAILBOX);
+  wire       tx_store   = mbox_write & ~tx_full;
+  wire       pull_fire  = tick & (wait_cnt == 12'd0) & (opcode == OP_PULL) & tx_avail;
+
+  integer k;
+  always @(posedge clk) begin
+    if (!rst_n || ctrl_write) begin
+      for (k = 0; k < 4; k = k + 1)
+        txq[k] <= 8'd0;
+      tx_wp       <= 2'd0;
+      tx_rp       <= 2'd0;
+      tx_cnt      <= 3'd0;
+      tx_overflow <= 1'b0;
+    end else begin
+      if (tx_store) begin
+        txq[tx_wp] <= wr_data[7:0];
+        tx_wp      <= tx_wp + 2'd1;
+      end else if (mbox_write) begin
+        tx_overflow <= 1'b1;                 // full: byte dropped
+      end
+      if (pull_fire)
+        tx_rp <= tx_rp + 2'd1;
+      case ({tx_store, pull_fire})
+        2'b10:   tx_cnt <= tx_cnt + 3'd1;
+        2'b01:   tx_cnt <= tx_cnt - 3'd1;
+        default: tx_cnt <= tx_cnt;           // both or neither
+      endcase
+    end
+  end
+
+  // ---------------------------------------------------------------
+  // RX FIFO (engine -> host), 4 bytes. Filled by PUSH, emptied by host
+  // reads of RX. PUSH never stalls, so receive timing stays exact; if the
+  // FIFO is full the new byte is dropped and RX overflow is flagged.
+  // (A program can avoid that with WAITPIN on input 6 = RX FIFO full.)
+  // ---------------------------------------------------------------
+  reg [7:0] rxq [0:3];
+  reg [1:0] rx_wp, rx_rp;
+  reg [2:0] rx_cnt;
+  reg       rx_overflow;
+  integer   m;
+
+  wire       rx_avail     = (rx_cnt != 3'd0);
+  wire       rx_fifo_full = (rx_cnt == 3'd4);
+  wire       push_fire    = tick & (wait_cnt == 12'd0) & (opcode == OP_PUSH);
+  wire       rx_store     = push_fire & ~rx_fifo_full;
+  wire       rx_read      = rd_done & (rd_addr == ADDR_RX) & rx_avail;
 
   always @(posedge clk) begin
-    if (!rst_n) begin
-      mbox      <= 8'd0;
-      mbox_full <= 1'b0;
-    end else if (mbox_write) begin
-      mbox      <= wr_data[7:0];
-      mbox_full <= 1'b1;          // (if a PULL takes the old byte in this same
-                                  //  cycle, the new byte simply stays queued)
-    end else if (pull_fire) begin
-      mbox_full <= 1'b0;
+    if (!rst_n || ctrl_write) begin
+      for (m = 0; m < 4; m = m + 1)
+        rxq[m] <= 8'd0;
+      rx_wp       <= 2'd0;
+      rx_rp       <= 2'd0;
+      rx_cnt      <= 3'd0;
+      rx_overflow <= 1'b0;
+    end else begin
+      if (rx_store) begin
+        rxq[rx_wp] <= isr;
+        rx_wp      <= rx_wp + 2'd1;
+      end else if (push_fire) begin
+        rx_overflow <= 1'b1;                 // full: byte dropped
+      end
+      if (rx_read)
+        rx_rp <= rx_rp + 2'd1;
+      case ({rx_store, rx_read})
+        2'b10:   rx_cnt <= rx_cnt + 3'd1;
+        2'b01:   rx_cnt <= rx_cnt - 3'd1;
+        default: rx_cnt <= rx_cnt;
+      endcase
     end
+  end
+
+  // ---------------------------------------------------------------
+  // "Program write dropped" flag: the host tried to write program memory
+  // while the engine was running (the write was ignored).
+  // ---------------------------------------------------------------
+  reg write_dropped;
+  always @(posedge clk) begin
+    if (!rst_n || ctrl_write)
+      write_dropped <= 1'b0;
+    else if (wr_en & ~wr_addr[7] & run)
+      write_dropped <= 1'b1;
   end
 
   // ---------------------------------------------------------------
   // Inputs: one 16-entry list the instructions pick from by index.
   // ---------------------------------------------------------------
-  reg       rx_full;
-  wire [15:0] inputs = {in_bus[15:8], 1'b0, rx_full, mbox_full, in_bus[4:0]};
+  wire [15:0] inputs = {in_bus[15:8], 1'b0, rx_fifo_full, tx_avail, in_bus[4:0]};
 
   wire in_bit_in  = inputs[arg[3:0]];   // IN / WAITPIN input
   wire out_bit    = arg[10] ? osr[7] : osr[0];   // next OUT bit
   wire in_bit_jc  = inputs[arg[9:6]];   // JCOND input
 
-  // ---------------------------------------------------------------
-  // RX mailbox: engine -> host, one byte + "full" + "overflow".
-  // PUSH never stalls, so protocol timing stays exact; if the host was
-  // too slow, the old byte is replaced and overflow is flagged.
-  // ---------------------------------------------------------------
-  reg [7:0] rx_mbox;
-  reg       rx_overflow;
-
-  wire push_fire = tick & (wait_cnt == 12'd0) & (opcode == OP_PUSH);
-  wire rx_read   = rd_done & (rd_addr == ADDR_RX);
-
-  always @(posedge clk) begin
-    if (!rst_n) begin
-      rx_mbox     <= 8'd0;
-      rx_full     <= 1'b0;
-      rx_overflow <= 1'b0;
-    end else if (push_fire) begin
-      rx_mbox     <= isr;
-      rx_full     <= 1'b1;
-      if (rx_full && !rx_read)
-        rx_overflow <= 1'b1;
-    end else if (rx_read) begin
-      rx_full     <= 1'b0;
-      rx_overflow <= 1'b0;
-    end
-  end
-
   // Host read-back
   always @(*) begin
     case (rd_addr)
-      ADDR_STATUS: rd_data = {2'b00, pc, 4'b0000, rx_overflow, run, rx_full, mbox_full};
-      ADDR_RX:     rd_data = {8'h00, rx_mbox};
+      ADDR_STATUS: rd_data = {2'b00, pc, 2'b00, write_dropped, tx_overflow,
+                              rx_overflow, run, rx_avail, tx_full};
+      ADDR_RX:     rd_data = {8'h00, rxq[rx_rp]};
+      ADDR_LEVELS: rd_data = {9'd0, rx_cnt, 1'b0, tx_cnt};
       default:     rd_data = 16'h0000;
     endcase
   end
@@ -270,8 +327,8 @@ module engine (
                 pc <= pc + 6'd1;      // counter reached 0: fall through
             end
             OP_PULL: begin
-              if (mbox_full) begin
-                osr <= mbox;
+              if (tx_avail) begin
+                osr <= tx_head;
                 pc  <= pc + 6'd1;
               end                     // else: stall on this line
             end

@@ -10,7 +10,7 @@ import cocotb
 from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles
 
-from isa import (CAPTURE_DEPTH, JMP, JCOND, UI, ADDR_CONTROL, ADDR_DIVIDER, ADDR_MAILBOX, ADDR_STATUS, ADDR_RX, SET,
+from isa import (ADDR_LEVELS, FIFO_DEPTH, CAPTURE_DEPTH, JMP, JCOND, UI, ADDR_CONTROL, ADDR_DIVIDER, ADDR_MAILBOX, ADDR_STATUS, ADDR_RX, SET,
                  ADDR_CAPTURE, ADDR_CAP_DIV, ADDR_CAP_INFO, ADDR_CAP_TIME,
                  SETP, WAIT, HALT, UIO,
                  uart_tx_program, uart_tx_mailbox_program, spi_tx_program,
@@ -226,6 +226,7 @@ async def test_program_writes_ignored_while_running(dut):
     for line in range(23):                       # try to replace every line ...
         await host.write(line, SET(0x00))        # ... with "drive all pins low"
     await host.deselect()
+    assert (await host.read(ADDR_STATUS) >> 5) & 1 == 1, "STATUS flags the dropped program writes"
     for _ in range(2):
         # The engine kept running during the writes, so we may be mid-byte:
         # sync on the idle gap (>= 2 bit times high) before the next start bit.
@@ -316,14 +317,24 @@ async def uart_send_to_chip(dut, host, byte, pin=0, bit_cycles=BIT_CYCLES):
 
 @cocotb.test()
 async def test_status_readback(dut):
-    """Host read frames: STATUS after reset is 0; writing the mailbox while
-    stopped sets 'TX full'; starting a program sets 'run'."""
+    """Host read frames: STATUS after reset is 0. Mailbox writes while stopped
+    fill the 4-byte TX FIFO (LEVELS counts them); the 4th sets 'TX full', a 5th
+    is dropped and sets 'TX overflow'. A CONTROL write clears FIFOs and flags."""
     host = await start(dut)
     assert await host.read(ADDR_STATUS) == 0
     await host.send_byte(0x42)
-    assert await host.read(ADDR_STATUS) & 0x1 == 1, "TX full after a mailbox write"
+    assert (await host.read(ADDR_LEVELS)) & 0x7 == 1, "1 byte in TX FIFO"
+    for b in (0x43, 0x44, 0x45):
+        await host.send_byte(b)
+    st = await host.read(ADDR_STATUS)
+    assert st & 0x1 == 1 and (st >> 4) & 1 == 0, f"TX full, no overflow yet (0x{st:04X})"
+    await host.send_byte(0x46)
+    assert (await host.read(ADDR_STATUS) >> 4) & 1 == 1, "5th byte dropped: TX overflow"
     await host.load_and_run(mirror_program())
-    assert (await host.read(ADDR_STATUS) >> 2) & 1 == 1, "run bit set"
+    st = await host.read(ADDR_STATUS)
+    assert (st >> 2) & 1 == 1, "run bit set"
+    assert st & 0x11 == 0, "CONTROL write cleared the TX FIFO and the overflow flag"
+    assert (await host.read(ADDR_LEVELS)) & 0x7 == 0
 
 
 @cocotb.test()
@@ -358,19 +369,24 @@ async def test_uart_rx(dut):
 
 
 @cocotb.test()
-async def test_uart_rx_overflow_flag(dut):
-    """If the host doesn't read in time, the newer byte wins and overflow is flagged.
-    The engine itself never stalls on PUSH, so receive timing stays exact."""
+async def test_uart_rx_fifo_and_overflow(dut):
+    """The 4-byte RX FIFO holds bytes until the host reads them. Five bytes
+    arrive with no reads: the first four are kept in order, the fifth is
+    dropped and 'RX overflow' is set. PUSH never stalls, so receive timing
+    stays exact."""
     host = await start(dut)
     host._set(0, 1)
     await host.load_and_run(uart_rx_program())
-    await uart_send_to_chip(dut, host, 0x11)
-    await uart_send_to_chip(dut, host, 0x22)
+    for b in (0x11, 0x22, 0x33, 0x44, 0x55):
+        await uart_send_to_chip(dut, host, b)
     await ClockCycles(dut.clk, BIT_CYCLES)
     status = await host.read(ADDR_STATUS)
-    assert status & 0x2 and status & 0x8, f"expected RX full + overflow, status=0x{status:04X}"
-    assert await host.read(ADDR_RX) == 0x22
-    assert (await host.read(ADDR_STATUS)) & 0xA == 0, "flags cleared by reading RX"
+    assert status & 0x2 and status & 0x8, f"expected RX data + overflow, status=0x{status:04X}"
+    assert (await host.read(ADDR_LEVELS) >> 4) & 0x7 == FIFO_DEPTH
+    got = [await host.read(ADDR_RX) for _ in range(FIFO_DEPTH)]
+    dut._log.info(f"RX FIFO gave {[hex(g) for g in got]}")
+    assert got == [0x11, 0x22, 0x33, 0x44]
+    assert (await host.read(ADDR_STATUS)) & 0x2 == 0, "RX FIFO empty after 4 reads"
 
 
 async def spi_device_duplex(dut, host, replies, mosi=1, sck=2, cs=3, miso=1):
@@ -660,3 +676,24 @@ async def test_program_uses_lines_above_32(dut):
         assert tx(dut) == level
     pc = (await host.read(ADDR_STATUS) >> 8) & 0x3F
     assert 40 <= pc <= 44, f"PC = {pc}, expected 40-44"
+
+
+
+# ---------------------------------------------------------------- FIFOs
+@cocotb.test()
+async def test_tx_fifo_burst(dut):
+    """The host writes 4 bytes back-to-back without checking STATUS; the 4-byte
+    TX FIFO holds them and the UART program sends all four in order."""
+    host = await start(dut)
+    await host.load_and_run(uart_tx_mailbox_program())
+
+    async def receive_n(n):
+        return [await receive_byte(dut) for _ in range(n)]
+
+    rx = cocotb.start_soon(receive_n(4))
+    for ch in b"WXYZ":
+        await host.send_byte(ch)
+    got = await rx
+    dut._log.info(f"burst received {bytes(got)!r}")
+    assert bytes(got) == b"WXYZ"
+    assert (await host.read(ADDR_STATUS) >> 4) & 1 == 0, "no TX overflow"

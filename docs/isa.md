@@ -1,4 +1,4 @@
-# Instruction set and host interface (Layer 6 + headroom: 64-line program, 32-entry capture)
+# Instruction set and host interface (Layer 6 + headroom + FIFOs)
 
 ## Instructions
 16-bit instructions: `[15:12]` opcode, `[11:0]` argument.
@@ -15,10 +15,10 @@ One tick = `divider + 1` clock cycles.
 | 0x4 | SETP | `[3:0]` pin, `[4]` value | Drive one pin, others unchanged | 1 |
 | 0x5 | LOOP | `[7:0]` n | Loop counter = n (0 = 256) | 1 |
 | 0x6 | DJNZ | `[5:0]` addr | Counter − 1; jump to addr if result ≠ 0 | 1 |
-| 0x7 | PULL | — | Shift register (OSR) = mailbox byte; stall until one is there | 1 (+ stall) |
+| 0x7 | PULL | — | Shift register (OSR) = next byte from the 4-byte TX FIFO; stall until one is there | 1 (+ stall) |
 | 0x8 | OUT | `[3:0]` pin, `[7:4]` side_pin, `[8]` side_en, `[9]` side_val, `[10]` msb_first | pin = next OSR bit, shift OSR. If side_en, side_pin = side_val in the same tick | 1 |
 | 0x9 | IN | `[3:0]` input, `[4]` msb_first | Shift one input bit into the input shift register (ISR) | 1 |
-| 0xA | PUSH | — | RX mailbox = ISR for the host. Never stalls; sets overflow if the host hadn't read the previous byte | 1 |
+| 0xA | PUSH | — | ISR → 4-byte RX FIFO for the host. Never stalls; if the FIFO is full the byte is dropped and RX overflow is set | 1 |
 | 0xB | WAITPIN | `[3:0]` input, `[4]` level | Stall until input == level | 1 (+ stall) |
 | 0xC | JCOND | `[5:0]` addr, `[9:6]` input, `[10]` level | Go to addr if input == level, else next line | 1 |
 
@@ -36,8 +36,8 @@ Open-drain pins are also inputs with the same index, so a program can release a 
 | Index | Source |
 |---|---|
 | 0–4 | `ui_in[0..4]` |
-| 5 | TX mailbox full (host has sent a byte) |
-| 6 | RX mailbox full (host hasn't read the last byte) |
+| 5 | TX FIFO has data (host has queued at least one byte) |
+| 6 | RX FIFO full (a PUSH now would drop the byte; `WAITPIN 6, 0` waits for room) |
 | 7 | constant 0 |
 | 8–14 | `uio[0..6]` |
 | 15 | constant 0 |
@@ -87,11 +87,12 @@ The engine keeps running while the host talks to it.
 | Address | Register |
 |---|---|
 | 0x00–0x3F | Program memory, lines 0–63 (writes ignored while running) |
-| 0x80 | CONTROL: bit 0 = run. Any write restarts at line 0 |
+| 0x80 | CONTROL: bit 0 = run. Any write restarts at line 0 and clears both FIFOs and the error flags |
 | 0x81 | DIVIDER: one tick every (value + 1) clocks |
-| 0x82 | MAILBOX: `[7:0]` = byte for the next `PULL` |
-| 0xC0 (read) | STATUS: `[0]` TX full, `[1]` RX full, `[2]` run, `[3]` RX overflow, `[13:8]` PC |
-| 0xC1 (read) | RX: `[7:0]` last pushed byte. Reading clears RX full and overflow |
+| 0x82 | MAILBOX: `[7:0]` = byte into the 4-byte TX FIFO (for `PULL`) |
+| 0xC0 (read) | STATUS: `[0]` TX FIFO full, `[1]` RX data available, `[2]` run, `[3]` RX overflow, `[4]` TX overflow, `[5]` program write dropped (written while running), `[13:8]` PC |
+| 0xC1 (read) | RX: `[7:0]` oldest received byte; reading removes it from the RX FIFO |
+| 0xC4 (read) | LEVELS: `[2:0]` bytes in TX FIFO, `[6:4]` bytes in RX FIFO |
 
 | 0x83 | CAPTURE: `[0]` enable. Every write clears the capture buffer, overflow and timestamp |
 | 0x84 | CAP_DIV: capture timestamp counts once every (value + 1) clocks |
@@ -99,7 +100,7 @@ The engine keeps running while the host talks to it.
 | 0xC3 (read) | CAP_TIME: timestamp of the oldest entry; reading it removes that entry |
 
 Load sequence: select → CONTROL = 0 (stop) → program lines → DIVIDER → CONTROL = 1 → deselect.
-Send data: read STATUS until TX full = 0, then write MAILBOX. Receive data: read STATUS until RX full = 1, then read RX.
+Send data: write up to 4 bytes to MAILBOX; before more, check STATUS TX full = 0. Receive data: read STATUS until RX data available = 1, then read RX (up to 4 bytes are buffered). Error flags (overflows, dropped program write) stay set until the next CONTROL write.
 
 After reset: program memory = all HALT, run = 0, outputs idle high.
 
