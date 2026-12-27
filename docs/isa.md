@@ -1,4 +1,4 @@
-# Instruction set and host interface (Layer 6 + headroom + FIFOs + Batch A)
+# Instruction set and host interface (Layer 6 + headroom + FIFOs + Batch A + Batch B)
 
 ## Instructions
 16-bit instructions: `[15:12]` opcode, `[11:0]` argument.
@@ -19,7 +19,7 @@ One tick = `divider + 1` clock cycles.
 | 0x8 | OUT | `[3:0]` pin, `[7:4]` side_pin, `[8]` side_en, `[9]` side_val, `[10]` msb_first | pin = next OSR bit, shift OSR. If side_en, side_pin = side_val in the same tick | 1 |
 | 0x9 | IN | `[3:0]` input, `[4]` msb_first, `[5]` side_en, `[9:6]` side_pin, `[10]` side_val | Shift one input bit into the input shift register (ISR). Optional side-set in the same tick | 1 |
 | 0xA | PUSH | — | ISR → 4-byte RX FIFO for the host. Never stalls; if the FIFO is full the byte is dropped and RX overflow is set | 1 |
-| 0xB | WAITPIN | `[3:0]` input, `[4]` level | Stall until input == level. If TIMEOUT ≠ 0, give up after TIMEOUT ticks: continue to the next line with input 7 = 1 and STATUS bit 6 set | 1 (+ stall) |
+| 0xB | WAITPIN | `[3:0]` input, `[4]` level, `[6:5]` action (01 IN, 10 OUT), `[10:7]` data input/pin, `[11]` msb_first | Stall until input == level. With an action, the same tick also does an IN (from input `[10:7]`) or an OUT (to pin `[10:7]`): wait-and-shift. If TIMEOUT ≠ 0, give up after TIMEOUT ticks: continue to the next line with input 7 = 1 and STATUS bit 6 set (no shift) | 1 (+ stall) |
 | 0xC | JCOND | `[5:0]` addr, `[9:6]` input, `[10]` level | Go to addr if input == level, else next line | 1 |
 | 0xD | CAP | `[11:10]` op, `[7:0]` value | op 01 = start capture (clears the buffer; value = line mask, 0 = all 8); op 00 = stop (keeps the buffer); op 10 = MARK (stores a bookmark entry with this value) | 1 |
 
@@ -105,11 +105,15 @@ The engine keeps running while the host talks to it.
 | 0x81 | DIVIDER: one tick every (value + 1) clocks |
 | 0x82 | MAILBOX: `[7:0]` = byte into the 4-byte TX FIFO (for `PULL`) |
 | 0x85 | TIMEOUT: `[11:0]` the most ticks a WAITPIN waits (0 = wait forever) |
-| 0xC0 (read) | STATUS: `[0]` TX FIFO full, `[1]` RX data available, `[2]` run, `[3]` RX overflow, `[4]` TX overflow, `[5]` program write dropped (written while running), `[6]` WAITPIN timed out, `[7]` capture overflow, `[13:8]` PC |
+| 0x87 | STEP: while stopped, run exactly one tick from the current PC (no reset) |
+| 0x88 | BREAK: `[5:0]` line, `[6]` enable. The engine stops BEFORE executing that line (STATUS bit 14) |
+| 0x89 | RESUME: while stopped, continue from the current PC; the breakpoint is skipped once |
+| 0x8A | AUTO: `[0]` auto-pull, `[1]` auto-push, `[2]` wrap enable, `[8:3]` wrap bottom, `[14:9]` wrap top |
+| 0xC0 (read) | STATUS: `[0]` TX FIFO full, `[1]` RX data available, `[2]` run, `[3]` RX overflow, `[4]` TX overflow, `[5]` program write dropped (written while running), `[6]` WAITPIN timed out, `[7]` capture overflow, `[13:8]` PC, `[14]` halted at breakpoint |
 | 0xC1 (read) | RX: `[7:0]` oldest received byte; reading removes it from the RX FIFO |
 | 0xC4 (read) | LEVELS: `[2:0]` bytes in TX FIFO, `[6:4]` bytes in RX FIFO |
 | 0xC5 (read) | DBG0: `[15:8]` OSR, `[7:0]` ISR |
-| 0xC6 (read) | DBG1: `[7:0]` loop counter |
+| 0xC6 (read) | DBG1: `[7:0]` loop counter, `[10:8]` ISR bit count, `[15:12]` OSR bits left |
 | 0xC7 (read) | DBG2: `[11:0]` wait counter |
 | 0xC8 (read) | DBG3: divider counter |
 
@@ -137,3 +141,13 @@ The program can start and stop the capture itself (`CAP` instruction), so the re
 transaction of interest. The start mask selects which lines create entries (each entry still stores all 8 lines).
 `MARK v` writes a bookmark (kind = 1, value = v) into the same timeline, e.g. "address phase done". If a MARK and a
 line change happen in the same cycle, the MARK is stored first and the change one cycle later.
+
+## Streaming and debug (Batch B)
+- **Auto-pull**: when the OSR has no bits left, `OUT` takes the next TX FIFO byte in the same tick (no `PULL`
+  line, no gap between bytes). If the FIFO is empty, `OUT` stalls (its side-set waits too).
+- **Auto-push**: the 8th `IN` bit sends the ISR to the RX FIFO in the same tick (no `PUSH` line).
+- **Wrap**: after line `top`, the next line is `bottom`, for free. With auto-pull, `OUT` + `SETP` is a complete
+  2-line, 2-ticks-per-bit SPI stream; with auto-push, `OUT` + `IN` is full duplex.
+- **Wait-and-shift**: `WAITPIN SCK, 1, IN MOSI` samples the data on the clock edge itself: an SPI target in 2 lines.
+- **Single-step / breakpoint**: STEP, BREAK and RESUME let the host walk through a program on the real chip;
+  program lines can be rewritten while halted. A breakpoint re-arms once the PC leaves its line.

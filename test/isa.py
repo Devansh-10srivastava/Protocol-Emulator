@@ -24,6 +24,10 @@ ADDR_DBG0 = 0xC5       # read: [15:8] OSR, [7:0] ISR
 ADDR_DBG1 = 0xC6       # read: [7:0] loop counter
 ADDR_DBG2 = 0xC7       # read: [11:0] wait counter
 ADDR_DBG3 = 0xC8       # read: divider counter
+ADDR_STEP = 0x87       # write (while stopped): run exactly one tick
+ADDR_BREAK = 0x88      # write: [5:0] line, [6] enable
+ADDR_RESUME = 0x89     # write (while stopped): continue from the current PC
+ADDR_AUTO = 0x8A       # write: [0] auto-pull, [1] auto-push, [2] wrap, [8:3] bottom, [14:9] top
 # Burst addresses (loader)
 ADDR_PROG_BURST = 0x40 # + start line: 16 bits per line, auto-increment
 ADDR_MBOX_BURST = 0x86 # 8 bits per byte into the TX FIFO
@@ -127,16 +131,37 @@ def PUSH():
     return _enc("PUSH")
 
 
-def WAITPIN(src, level):
-    """Stall until input `src` == level."""
-    assert 0 <= src <= 15 and level in (0, 1)
-    return _enc("WAITPIN", (level << 4) | src)
+def WAITPIN(src, level, action=None, data=0, msb_first=False):
+    """Stall until input `src` == level.
+    Batch B wait-and-shift: action="in" also shifts input `data` into the ISR on
+    that edge; action="out" also shifts the next OSR bit onto pin `data`."""
+    assert 0 <= src <= 15 and level in (0, 1) and 0 <= data <= 15
+    act = {None: 0, "in": 1, "out": 2}[action]
+    return _enc("WAITPIN", ((1 if msb_first else 0) << 11) | (data << 7) | (act << 5)
+                | (level << 4) | src)
 
 
 def JCOND(addr, src, level):
     """Go to addr if input `src` == level, else continue."""
     assert 0 <= addr < PROGRAM_LINES and 0 <= src <= 15 and level in (0, 1)
     return _enc("JCOND", (level << 10) | (src << 6) | addr)
+
+
+def auto_config(autopull=False, autopush=False, wrap=None):
+    """Value for the AUTO register. wrap=(bottom, top): after line `top` the
+    next line is `bottom`, for free (no JMP)."""
+    v = (1 if autopull else 0) | ((1 if autopush else 0) << 1)
+    if wrap is not None:
+        bottom, top = wrap
+        assert 0 <= bottom < PROGRAM_LINES and 0 <= top < PROGRAM_LINES
+        v |= (1 << 2) | (bottom << 3) | (top << 9)
+    return v
+
+
+def BREAK_AT(line):
+    """Value for the BREAK register: stop before executing `line`."""
+    assert 0 <= line < PROGRAM_LINES
+    return (1 << 6) | line
 
 
 def CAP_START(mask=0):
