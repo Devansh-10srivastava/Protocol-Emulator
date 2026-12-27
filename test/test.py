@@ -14,7 +14,10 @@ from isa import (ADDR_LEVELS, FIFO_DEPTH, CAPTURE_DEPTH, JMP, JCOND, UI, ADDR_CO
                  ADDR_CAPTURE, ADDR_CAP_DIV, ADDR_CAP_INFO, ADDR_CAP_TIME,
                  SETP, WAIT, HALT, UIO,
                  uart_tx_program, uart_tx_mailbox_program, spi_tx_program,
-                 uart_rx_program, spi_xfer_program, mirror_program, i2c_write_program)
+                 uart_rx_program, spi_xfer_program, mirror_program, i2c_write_program,
+                 ADDR_TIMEOUT, ADDR_DBG0, ADDR_DBG1, ADDR_PROG_BURST, ADDR_MBOX_BURST,
+                 ADDR_RX_BURST, TIMED_OUT, OSR_BIT0, CAP_START, CAP_STOP, MARK,
+                 LOOP, DJNZ, IN, OUT, PULL, PUSH, WAITPIN, spi_fast_tx_program)
 
 BIT_CYCLES = 434          # 50 MHz / 115200 baud
 CLK_PERIOD_NS = 20        # 50 MHz
@@ -86,6 +89,52 @@ class Host:
         self._set(SCK, 0)
         await self.deselect()
         return value
+
+    async def shift(self, value, nbits, half=HOST_READ_HALF, sample=False):
+        """Clock nbits of value out on MOSI (MSB first); optionally sample MISO
+        just before each rising edge. Returns the sampled bits."""
+        got = 0
+        for i in range(nbits - 1, -1, -1):
+            self._set(MOSI, (value >> i) & 1)
+            self._set(SCK, 0)
+            await ClockCycles(self.dut.clk, half)
+            if sample:
+                got = (got << 1) | ((int(self.dut.uio_out.value) >> MISO) & 1)
+            self._set(SCK, 1)
+            await ClockCycles(self.dut.clk, half)
+        self._set(SCK, 0)
+        return got
+
+    async def load_burst_and_run(self, program, divider=0):
+        """Batch A: load the whole program in ONE program-burst transfer."""
+        await self.select()
+        await self.write(ADDR_CONTROL, 0)
+        await self.deselect()
+        await self.select()
+        await self.shift(ADDR_PROG_BURST + 0, 8)
+        for word in program:
+            await self.shift(word, 16)
+        await self.deselect()
+        await self.select()
+        await self.write(ADDR_DIVIDER, divider)
+        await self.write(ADDR_CONTROL, 1)
+        await self.deselect()
+
+    async def mailbox_burst(self, data):
+        """Batch A: send several bytes into the TX FIFO after one address."""
+        await self.select()
+        await self.shift(ADDR_MBOX_BURST, 8)
+        for b in data:
+            await self.shift(b, 8)
+        await self.deselect()
+
+    async def rx_burst(self, n):
+        """Batch A: read n bytes from the RX FIFO after one address."""
+        await self.select()
+        await self.shift(ADDR_RX_BURST, 8)
+        out = [await self.shift(0, 8, sample=True) for _ in range(n)]
+        await self.deselect()
+        return out
 
     async def send_byte(self, byte):
         """Put one byte in the mailbox for the next PULL."""
@@ -697,3 +746,211 @@ async def test_tx_fifo_burst(dut):
     dut._log.info(f"burst received {bytes(got)!r}")
     assert bytes(got) == b"WXYZ"
     assert (await host.read(ADDR_STATUS) >> 4) & 1 == 0, "no TX overflow"
+
+
+
+# ---------------------------------------------------------------- Batch A
+@cocotb.test()
+async def test_burst_program_load(dut):
+    """Batch A: the whole UART program is loaded in one program-burst transfer
+    (address once, then 16 bits per line), and it runs correctly."""
+    host = await start(dut)
+    await host.load_burst_and_run(uart_tx_mailbox_program())
+    rx = cocotb.start_soon(receive_byte(dut))
+    await host.send_byte(ord("B"))
+    assert await rx == ord("B")
+
+
+@cocotb.test()
+async def test_mailbox_burst(dut):
+    """Batch A: four bytes sent in one mailbox burst (8 bits each) all go out."""
+    host = await start(dut)
+    await host.load_and_run(uart_tx_mailbox_program())
+
+    async def receive_n(n):
+        return [await receive_byte(dut) for _ in range(n)]
+
+    rx = cocotb.start_soon(receive_n(4))
+    await host.mailbox_burst(b"ABCD")
+    got = await rx
+    dut._log.info(f"mailbox burst received {bytes(got)!r}")
+    assert bytes(got) == b"ABCD"
+
+
+@cocotb.test()
+async def test_rx_burst_read(dut):
+    """Batch A: the chip receives 3 UART bytes; the host reads all 3 in one
+    RX-burst transfer (address once, then 8 bits per byte)."""
+    host = await start(dut)
+    host._set(0, 1)
+    await host.load_and_run(uart_rx_program())
+    for b in (0x12, 0x34, 0x56):
+        await uart_send_to_chip(dut, host, b)
+    await ClockCycles(dut.clk, BIT_CYCLES)
+    got = await host.rx_burst(3)
+    dut._log.info(f"RX burst read {[hex(g) for g in got]}")
+    assert got == [0x12, 0x34, 0x56]
+    assert (await host.read(ADDR_STATUS)) & 0x2 == 0, "RX FIFO empty after the burst"
+
+
+@cocotb.test()
+async def test_spi_two_ticks_per_bit(dut):
+    """Batch A: side-set on DJNZ makes the SPI send loop 2 ticks per bit:
+    SCK rising edges are exactly 2 cycles apart inside a byte, data correct."""
+    host = await start(dut)
+    await host.load_and_run(spi_fast_tx_program())
+    rises = []
+
+    async def watch_sck():
+        prev = (int(dut.uo_out.value) >> 2) & 1
+        for n in range(3000):
+            await ClockCycles(dut.clk, 1)
+            now = (int(dut.uo_out.value) >> 2) & 1
+            if now and not prev:
+                rises.append(n)
+            prev = now
+
+    w = cocotb.start_soon(watch_sck())
+    device = cocotb.start_soon(spi_device(dut, 2))
+    await host.send_byte(0xA5)
+    await ClockCycles(dut.clk, 100)
+    await host.send_byte(0x3C)
+    got = await device
+    await w
+    gaps = [b - a for a, b in zip(rises[:8], rises[1:8])]
+    dut._log.info(f"SPI fast: got {[hex(g) for g in got]}, SCK rise gaps {gaps}")
+    assert got == [0xA5, 0x3C]
+    assert gaps == [2] * 7, f"expected 2-cycle bit period, got {gaps}"
+
+
+@cocotb.test()
+async def test_in_side_set(dut):
+    """Batch A: IN with side-set reads MISO and raises SCK in the same tick
+    (full-duplex SPI with one instruction fewer per bit)."""
+    host = await start(dut)
+    mosi, sck, cs = 1, 2, 3
+    prog = [
+        SET(1 << cs), PULL(), SETP(cs, 0), LOOP(8),
+        OUT(mosi, msb_first=True, side=(sck, 0)),   # 4
+        WAIT(3),                                    # 5
+        IN(UI(1), msb_first=True, side=(sck, 1)),   # 6: read MISO + SCK high
+        DJNZ(4, side=(sck, 1)),                     # 7
+        SETP(sck, 0), SETP(cs, 1), PUSH(), JMP(1),
+    ]
+    await host.load_and_run(prog)
+    device = cocotb.start_soon(spi_device_duplex(dut, host, [0x6B]))
+    await host.send_byte(0x9D)
+    for _ in range(20):
+        if (await host.read(ADDR_STATUS)) & 0x2:
+            break
+    reply = await host.read(ADDR_RX)
+    sent = await device
+    assert sent == [0x9D] and reply == 0x6B, f"sent {sent}, reply 0x{reply:02X}"
+
+
+@cocotb.test()
+async def test_cap_mark_timeline(dut):
+    """Batch A: the program starts capture (mask = ui_in[0] only), writes MARK
+    bookmarks around two WAITPINs, and stops capture. The host gets one timeline
+    mixing line changes (kind 0) and bookmarks (kind 1), in time order.
+    A change on a uio line (not in the mask) creates no entry."""
+    host = await start(dut)
+    host._set(0, 1)
+    prog = [
+        CAP_START(0x01),        # 0
+        MARK(0x11),             # 1
+        WAITPIN(UI(0), 0),      # 2
+        MARK(0x22),             # 3
+        WAITPIN(UI(0), 1),      # 4
+        MARK(0x33),             # 5
+        CAP_STOP(),             # 6
+        HALT(),                 # 7
+    ]
+    await host.load_and_run(prog)
+    await ClockCycles(dut.clk, 50)
+    dut.uio_in.value = 0x04                 # not in the mask: ignored
+    await ClockCycles(dut.clk, 50)
+    host._set(0, 0)
+    await ClockCycles(dut.clk, 200)
+    host._set(0, 1)
+    await ClockCycles(dut.clk, 200)
+    entries = []
+    while True:
+        info = await host.read(ADDR_CAP_INFO)
+        if info & 0x3F == 0:
+            break
+        t = await host.read(ADDR_CAP_TIME)
+        entries.append(((info >> 7) & 1, info >> 8, t))
+    dut._log.info("timeline (kind, value, time): " + str([(k, hex(v), t) for k, v, t in entries]))
+    kinds_vals = [(k, v & 0x01 if k == 0 else v) for k, v, _ in entries]
+    assert kinds_vals == [(0, 1), (1, 0x11), (0, 0), (1, 0x22), (0, 1), (1, 0x33)], kinds_vals
+    times = [t for _, _, t in entries]
+    assert times == sorted(times)
+    assert times[2] - times[0] >= 95 and times[4] - times[2] >= 195
+
+
+@cocotb.test()
+async def test_waitpin_timeout(dut):
+    """Batch A: TIMEOUT = 100 ticks. A WAITPIN for a pin that never changes gives
+    up, JCOND on input 7 takes the error path, and STATUS bit 6 is set. When the
+    pin does arrive in time, the normal path runs."""
+    host = await start(dut)
+    prog = [
+        WAITPIN(UI(1), 1),          # 0: wait for ui_in[1] high
+        JCOND(4, TIMED_OUT, 1),     # 1: timed out? -> 4
+        SETP(0, 1),                 # 2: normal path: pin 0 high
+        HALT(),                     # 3
+        SETP(0, 0),                 # 4: error path: pin 0 low
+        HALT(),                     # 5
+    ]
+    await host.select()
+    await host.write(ADDR_TIMEOUT, 100)
+    await host.deselect()
+    await host.load_and_run(prog)
+    await ClockCycles(dut.clk, 200)
+    assert tx(dut) == 0, "error path taken after the timeout"
+    assert (await host.read(ADDR_STATUS) >> 6) & 1 == 1, "STATUS timeout flag"
+    # Pin arrives in time: normal path, flag cleared by the CONTROL write in load_and_run
+    host._set(1, 1)
+    await host.load_and_run(prog)
+    await ClockCycles(dut.clk, 50)
+    assert tx(dut) == 1, "normal path"
+    assert (await host.read(ADDR_STATUS) >> 6) & 1 == 0
+
+
+@cocotb.test()
+async def test_branch_on_data_and_debug_readback(dut):
+    """Batch A: JCOND on input 15 (OSR bit 0) branches on the data byte the host
+    sent; debug registers show OSR, ISR and the loop counter."""
+    host = await start(dut)
+    prog = [
+        LOOP(5),                    # 0
+        PULL(),                     # 1
+        JCOND(5, OSR_BIT0, 1),      # 2: data bit 0 == 1 -> 5
+        SETP(0, 0),                 # 3
+        HALT(),                     # 4
+        SETP(0, 1),                 # 5
+        HALT(),                     # 6
+    ]
+    for byte, expect in ((0x81, 1), (0x80, 0)):
+        await host.load_and_run(prog)
+        await host.send_byte(byte)
+        await ClockCycles(dut.clk, 20)
+        assert tx(dut) == expect, f"byte 0x{byte:02X}: pin {tx(dut)}, expected {expect}"
+        assert (await host.read(ADDR_DBG0)) >> 8 == byte, "DBG0 shows OSR"
+        assert (await host.read(ADDR_DBG1)) & 0xFF == 5, "DBG1 shows the loop counter"
+
+
+@cocotb.test()
+async def test_status_capture_overflow(dut):
+    """Batch A: STATUS bit 7 shows a capture overflow, so one STATUS read tells
+    the host about every error (TX/RX overflow, write dropped, timeout, capture)."""
+    host = await start(dut)
+    assert (await host.read(ADDR_STATUS) >> 7) & 1 == 0
+    await host.select()
+    await host.write(ADDR_CAPTURE, 1)
+    await host.deselect()
+    for n in range(CAPTURE_DEPTH + 2):          # more changes than the buffer holds
+        host._set(0, n & 1 ^ 1)
+        await ClockCycles(dut.clk, 6)
+    assert (await host.read(ADDR_STATUS) >> 7) & 1 == 1, "capture overflow in STATUS"

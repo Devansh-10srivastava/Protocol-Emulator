@@ -1,4 +1,4 @@
-# Instruction set and host interface (Layer 6 + headroom + FIFOs)
+# Instruction set and host interface (Layer 6 + headroom + FIFOs + Batch A)
 
 ## Instructions
 16-bit instructions: `[15:12]` opcode, `[11:0]` argument.
@@ -14,13 +14,17 @@ One tick = `divider + 1` clock cycles.
 | 0x3 | JMP | `[5:0]` addr | Go to line addr | 1 |
 | 0x4 | SETP | `[3:0]` pin, `[4]` value | Drive one pin, others unchanged | 1 |
 | 0x5 | LOOP | `[7:0]` n | Loop counter = n (0 = 256) | 1 |
-| 0x6 | DJNZ | `[5:0]` addr | Counter − 1; jump to addr if result ≠ 0 | 1 |
+| 0x6 | DJNZ | `[5:0]` addr, `[6]` side_en, `[10:7]` side_pin, `[11]` side_val | Counter − 1; jump to addr if result ≠ 0. Optional side-set in the same tick | 1 |
 | 0x7 | PULL | — | Shift register (OSR) = next byte from the 4-byte TX FIFO; stall until one is there | 1 (+ stall) |
 | 0x8 | OUT | `[3:0]` pin, `[7:4]` side_pin, `[8]` side_en, `[9]` side_val, `[10]` msb_first | pin = next OSR bit, shift OSR. If side_en, side_pin = side_val in the same tick | 1 |
-| 0x9 | IN | `[3:0]` input, `[4]` msb_first | Shift one input bit into the input shift register (ISR) | 1 |
+| 0x9 | IN | `[3:0]` input, `[4]` msb_first, `[5]` side_en, `[9:6]` side_pin, `[10]` side_val | Shift one input bit into the input shift register (ISR). Optional side-set in the same tick | 1 |
 | 0xA | PUSH | — | ISR → 4-byte RX FIFO for the host. Never stalls; if the FIFO is full the byte is dropped and RX overflow is set | 1 |
-| 0xB | WAITPIN | `[3:0]` input, `[4]` level | Stall until input == level | 1 (+ stall) |
+| 0xB | WAITPIN | `[3:0]` input, `[4]` level | Stall until input == level. If TIMEOUT ≠ 0, give up after TIMEOUT ticks: continue to the next line with input 7 = 1 and STATUS bit 6 set | 1 (+ stall) |
 | 0xC | JCOND | `[5:0]` addr, `[9:6]` input, `[10]` level | Go to addr if input == level, else next line | 1 |
+| 0xD | CAP | `[11:10]` op, `[7:0]` value | op 01 = start capture (clears the buffer; value = line mask, 0 = all 8); op 00 = stop (keeps the buffer); op 10 = MARK (stores a bookmark entry with this value) | 1 |
+
+Side-set (OUT, DJNZ, IN) is applied after the instruction's own pin, so it wins if both name the same pin.
+With side-set on DJNZ, a send loop is `OUT` (data, clock low) + `DJNZ` (clock high): 2 ticks per bit.
 
 ### Output pin index (SET is uo_out only; SETP, OUT, side-set use this index)
 | Index | Pin | Type | Value 0 | Value 1 |
@@ -38,9 +42,9 @@ Open-drain pins are also inputs with the same index, so a program can release a 
 | 0–4 | `ui_in[0..4]` |
 | 5 | TX FIFO has data (host has queued at least one byte) |
 | 6 | RX FIFO full (a PUSH now would drop the byte; `WAITPIN 6, 0` waits for room) |
-| 7 | constant 0 |
+| 7 | last WAITPIN timed out (cleared when a WAITPIN completes normally) |
 | 8–14 | `uio[0..6]` |
-| 15 | constant 0 |
+| 15 | OSR bit 0 — branch on the data byte (`JCOND` on input 15) |
 
 Pin inputs pass through 2-flop synchronizers: the engine sees them 2 clock cycles late (a fixed, known delay).
 
@@ -80,6 +84,16 @@ after each byte, `JCOND` on TX-full to continue while the host queues bytes, the
 | `uio[7]` | `load_miso` — chip → host, MSB first (always an output) |
 
 Frame = 24 bits: 8-bit address + 16 data bits. Several frames per select.
+
+Burst transfers (Batch A) send the address once and then repeat until `load_cs_n` goes high:
+
+| Address | Burst | Bits per item |
+|---|---|---|
+| 0x40 + n | Program lines n, n+1, … (auto-increment) | 16 per line |
+| 0x86 | Bytes into the TX FIFO (same as MAILBOX) | 8 per byte |
+| 0xD1 (read) | Bytes from the RX FIFO (each one is removed after it is read) | 8 per byte |
+
+A mailbox byte costs 8 bits in a burst instead of 24 in a frame (3× the host throughput).
 Write frame (address < 0xC0): the host sends the data. Read frame (address ≥ 0xC0): the host sends zeros and
 samples MISO just before each of the last 16 SCK rising edges.
 The engine keeps running while the host talks to it.
@@ -90,17 +104,22 @@ The engine keeps running while the host talks to it.
 | 0x80 | CONTROL: bit 0 = run. Any write restarts at line 0 and clears both FIFOs and the error flags |
 | 0x81 | DIVIDER: one tick every (value + 1) clocks |
 | 0x82 | MAILBOX: `[7:0]` = byte into the 4-byte TX FIFO (for `PULL`) |
-| 0xC0 (read) | STATUS: `[0]` TX FIFO full, `[1]` RX data available, `[2]` run, `[3]` RX overflow, `[4]` TX overflow, `[5]` program write dropped (written while running), `[13:8]` PC |
+| 0x85 | TIMEOUT: `[11:0]` the most ticks a WAITPIN waits (0 = wait forever) |
+| 0xC0 (read) | STATUS: `[0]` TX FIFO full, `[1]` RX data available, `[2]` run, `[3]` RX overflow, `[4]` TX overflow, `[5]` program write dropped (written while running), `[6]` WAITPIN timed out, `[7]` capture overflow, `[13:8]` PC |
 | 0xC1 (read) | RX: `[7:0]` oldest received byte; reading removes it from the RX FIFO |
 | 0xC4 (read) | LEVELS: `[2:0]` bytes in TX FIFO, `[6:4]` bytes in RX FIFO |
+| 0xC5 (read) | DBG0: `[15:8]` OSR, `[7:0]` ISR |
+| 0xC6 (read) | DBG1: `[7:0]` loop counter |
+| 0xC7 (read) | DBG2: `[11:0]` wait counter |
+| 0xC8 (read) | DBG3: divider counter |
 
-| 0x83 | CAPTURE: `[0]` enable. Every write clears the capture buffer, overflow and timestamp |
+| 0x83 | CAPTURE: `[0]` enable, `[15:8]` line mask (0 = all 8). Every write clears the capture buffer, overflow and timestamp |
 | 0x84 | CAP_DIV: capture timestamp counts once every (value + 1) clocks |
-| 0xC2 (read) | CAP_INFO: `[5:0]` entries stored (0–32), `[6]` overflow, `[15:8]` value of the oldest entry |
+| 0xC2 (read) | CAP_INFO: `[5:0]` entries stored (0–32), `[6]` overflow, `[7]` kind of the oldest entry (0 = lines, 1 = MARK), `[15:8]` value of the oldest entry |
 | 0xC3 (read) | CAP_TIME: timestamp of the oldest entry; reading it removes that entry |
 
 Load sequence: select → CONTROL = 0 (stop) → program lines → DIVIDER → CONTROL = 1 → deselect.
-Send data: write up to 4 bytes to MAILBOX; before more, check STATUS TX full = 0. Receive data: read STATUS until RX data available = 1, then read RX (up to 4 bytes are buffered). Error flags (overflows, dropped program write) stay set until the next CONTROL write.
+Send data: write up to 4 bytes to MAILBOX; before more, check STATUS TX full = 0. Receive data: read STATUS until RX data available = 1, then read RX (up to 4 bytes are buffered). Error flags (overflows, dropped program write, WAITPIN timeout) stay set until the next CONTROL write. Capture overflow clears on the next CAPTURE write or CAP start.
 
 After reset: program memory = all HALT, run = 0, outputs idle high.
 
@@ -112,3 +131,9 @@ changes are dropped and overflow is set. Timestamps wrap at 65,536.
 
 Because the engine drives the same pins it watches, the chip can run a protocol and record the bus at the same time,
 including the other device's responses (I2C ACK, clock stretching), to the clock cycle.
+
+### Program-controlled capture (Batch A)
+The program can start and stop the capture itself (`CAP` instruction), so the recording covers exactly the
+transaction of interest. The start mask selects which lines create entries (each entry still stores all 8 lines).
+`MARK v` writes a bookmark (kind = 1, value = v) into the same timeline, e.g. "address phase done". If a MARK and a
+line change happen in the same cycle, the MARK is stored first and the change one cycle later.

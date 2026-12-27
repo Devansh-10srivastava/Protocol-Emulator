@@ -15,6 +15,9 @@
  *   Headroom: program memory 64 lines (6-bit PC and jump addresses).
  *   FIFOs: 4-byte TX and RX FIFOs replace the 1-byte mailboxes;
  *          program-write-dropped flag.
+ *   Batch A: side-set on DJNZ and IN; CAP instruction (capture start with
+ *          line mask / stop / MARK); WAITPIN timeout; branch on data
+ *          (input 15 = OSR bit 0); more error flags; debug read-back.
  *
  * Instruction format (16 bits):  [15:12] opcode   [11:0] argument
  *
@@ -25,17 +28,23 @@
  *  0x3  JMP   [5:0] addr                                 go to line addr                           1
  *  0x4  SETP  [3:0] pin, [4] value                       drive ONE pin, others unchanged           1
  *  0x5  LOOP  [7:0] n                                    loop counter = n                          1
- *  0x6  DJNZ  [5:0] addr                                 counter - 1; if result != 0 go to addr    1
+ *  0x6  DJNZ  [5:0] addr, [6] side_en, [10:7] side_pin,  counter - 1; if result != 0 go to addr;   1
+ *             [11] side_val                              optional side-set in the same tick
  *  0x7  PULL  -                                          OSR = next TX FIFO byte; stall until one  1 (+ stall)
  *                                                        is available
  *  0x8  OUT   [3:0] pin, [7:4] side_pin, [8] side_en,    pin = next OSR bit, shift OSR;            1
  *             [9] side_val, [10] msb_first               if side_en: side_pin = side_val in the
  *                                                        SAME tick (e.g. a clock pin)
- *  0x9  IN    [3:0] input, [4] msb_first                 shift one input bit into the ISR          1
+ *  0x9  IN    [3:0] input, [4] msb_first, [5] side_en,   shift one input bit into the ISR;         1
+ *             [9:6] side_pin, [10] side_val              optional side-set in the same tick
  *  0xA  PUSH  -                                          ISR -> RX FIFO (never stalls; if full,    1
  *                                                        the byte is dropped + RX overflow set)
- *  0xB  WAITPIN [3:0] input, [4] level                   stall until input == level                1 (+ stall)
+ *  0xB  WAITPIN [3:0] input, [4] level                   stall until input == level; gives up      1 (+ stall)
+ *                                                        after TIMEOUT ticks (if TIMEOUT != 0)
  *  0xC  JCOND [5:0] addr, [9:6] input, [10] level         go to addr if input == level, else next   1
+ *  0xD  CAP   [11:10] op, [7:0] value                    op 01: start capture, value = line mask   1
+ *                                                        op 00: stop capture
+ *                                                        op 10: MARK (bookmark = value)
  *
  * Output pins (index for SETP / OUT / side-set):
  *   0-7  uo_out[0..7], push-pull: value 0 = drive low, 1 = drive high
@@ -45,7 +54,8 @@
  *
  * Inputs (index for IN / WAITPIN / JCOND), all synchronized (2-cycle delay):
  *   0-4  ui_in[0..4]      5  TX FIFO has data    6  RX FIFO full
- *   7    constant 0       8-15 in_bus[15:8] (uio pins, from the top level)
+ *   7    last WAITPIN timed out                 8-14 uio[0..6]
+ *   15   OSR bit 0 (branch on data)
  *
  * One tick = (divider + 1) clock cycles. Every instruction has an exact duration.
  *
@@ -55,13 +65,17 @@
  *              both FIFOs and the error flags.
  *   0x81       DIVIDER: one tick every (value + 1) clocks
  *   0x82       MAILBOX: [7:0] = byte into the 4-byte TX FIFO (for PULL)
+ *   0x85       TIMEOUT: [11:0] max ticks a WAITPIN waits (0 = forever)
  *
  * Host-readable addresses (read frames):
  *   0xC0       STATUS: [0] TX FIFO full, [1] RX data available, [2] run,
  *                      [3] RX overflow, [4] TX overflow, [5] program write
- *                      dropped (written while running), [13:8] PC
+ *                      dropped (written while running), [6] WAITPIN timed
+ *                      out, [7] capture overflow, [13:8] PC
  *   0xC1       RX: [7:0] oldest received byte. Reading it removes it.
  *   0xC4       LEVELS: [2:0] bytes in TX FIFO, [6:4] bytes in RX FIFO
+ *   0xC5       DBG0: [15:8] OSR, [7:0] ISR       0xC6  DBG1: [7:0] loop counter
+ *   0xC7       DBG2: [11:0] wait counter          0xC8  DBG3: divider counter
  *   (error flags are cleared by any CONTROL write)
  */
 
@@ -78,6 +92,10 @@ module engine (
     input  wire [7:0]  rd_addr,   // host read
     input  wire        rd_done,
     output reg  [15:0] rd_data,
+    input  wire        cap_overflow,  // from the capture unit (for STATUS)
+    output wire        cap_fire,      // CAP instruction executed this cycle
+    output wire [1:0]  cap_op,        // 01 start, 00 stop, 10 mark
+    output wire [7:0]  cap_val,       // line mask (start) or bookmark (mark)
     output reg  [7:0]  pins_out,
     output reg  [6:0]  od_low,    // open-drain uio[6:0]: 1 = pull low, 0 = released
     output reg  [5:0]  pc
@@ -96,13 +114,19 @@ module engine (
   localparam OP_PUSH = 4'hA;
   localparam OP_WPIN = 4'hB;
   localparam OP_JCND = 4'hC;
+  localparam OP_CAP  = 4'hD;
 
   localparam ADDR_CONTROL = 8'h80;
   localparam ADDR_DIVIDER = 8'h81;
   localparam ADDR_MAILBOX = 8'h82;
   localparam ADDR_STATUS  = 8'hC0;
   localparam ADDR_RX      = 8'hC1;
+  localparam ADDR_TIMEOUT = 8'h85;
   localparam ADDR_LEVELS  = 8'hC4;
+  localparam ADDR_DBG0    = 8'hC5;
+  localparam ADDR_DBG1    = 8'hC6;
+  localparam ADDR_DBG2    = 8'hC7;
+  localparam ADDR_DBG3    = 8'hC8;
 
   reg run;
 
@@ -138,6 +162,9 @@ module engine (
   reg [7:0]  loop_cnt;
   reg [7:0]  osr;            // output shift register
   reg [7:0]  isr;            // input shift register
+  reg [11:0] tmo_cnt;        // ticks spent in the current WAITPIN
+  reg        timed_out;      // last WAITPIN gave up (input 7)
+  reg        timeout_flag;   // sticky: a WAITPIN timed out (STATUS bit 6)
 
   wire active = run & enable;
   wire tick   = active & (div_cnt == div);
@@ -245,19 +272,54 @@ module engine (
   // ---------------------------------------------------------------
   // Inputs: one 16-entry list the instructions pick from by index.
   // ---------------------------------------------------------------
-  wire [15:0] inputs = {in_bus[15:8], 1'b0, rx_fifo_full, tx_avail, in_bus[4:0]};
+  wire [15:0] inputs = {osr[0], in_bus[14:8], timed_out, rx_fifo_full, tx_avail, in_bus[4:0]};
 
   wire in_bit_in  = inputs[arg[3:0]];   // IN / WAITPIN input
   wire out_bit    = arg[10] ? osr[7] : osr[0];   // next OUT bit
   wire in_bit_jc  = inputs[arg[9:6]];   // JCOND input
 
+  // ---------------------------------------------------------------
+  // TIMEOUT register (own block: writing it never steals an engine tick)
+  // ---------------------------------------------------------------
+  reg [11:0] timeout_reg;
+  always @(posedge clk) begin
+    if (!rst_n)
+      timeout_reg <= 12'd0;
+    else if (wr_en && wr_addr == ADDR_TIMEOUT)
+      timeout_reg <= wr_data[11:0];
+  end
+
+  // ---------------------------------------------------------------
+  // Side-set: OUT, DJNZ and IN can also drive one pin in the same tick.
+  // ---------------------------------------------------------------
+  reg       side_en;
+  reg [3:0] side_pin;
+  reg       side_val;
+  always @(*) begin
+    case (opcode)
+      OP_OUT:  {side_en, side_pin, side_val} = {arg[8], arg[7:4],  arg[9]};
+      OP_DJNZ: {side_en, side_pin, side_val} = {arg[6], arg[10:7], arg[11]};
+      OP_IN:   {side_en, side_pin, side_val} = {arg[5], arg[9:6],  arg[10]};
+      default: {side_en, side_pin, side_val} = 6'd0;
+    endcase
+  end
+
+  // CAP instruction -> capture unit
+  assign cap_fire = tick & (wait_cnt == 12'd0) & (opcode == OP_CAP);
+  assign cap_op   = arg[11:10];
+  assign cap_val  = arg[7:0];
+
   // Host read-back
   always @(*) begin
     case (rd_addr)
-      ADDR_STATUS: rd_data = {2'b00, pc, 2'b00, write_dropped, tx_overflow,
-                              rx_overflow, run, rx_avail, tx_full};
+      ADDR_STATUS: rd_data = {2'b00, pc, cap_overflow, timeout_flag, write_dropped,
+                              tx_overflow, rx_overflow, run, rx_avail, tx_full};
       ADDR_RX:     rd_data = {8'h00, rxq[rx_rp]};
       ADDR_LEVELS: rd_data = {9'd0, rx_cnt, 1'b0, tx_cnt};
+      ADDR_DBG0:   rd_data = {osr, isr};
+      ADDR_DBG1:   rd_data = {8'h00, loop_cnt};
+      ADDR_DBG2:   rd_data = {4'h0, wait_cnt};
+      ADDR_DBG3:   rd_data = div_cnt;
       default:     rd_data = 16'h0000;
     endcase
   end
@@ -275,6 +337,9 @@ module engine (
       loop_cnt <= 8'd0;
       osr      <= 8'd0;
       isr      <= 8'd0;
+      tmo_cnt  <= 12'd0;
+      timed_out    <= 1'b0;
+      timeout_flag <= 1'b0;
       pins_out <= 8'hFF;              // idle high
       od_low   <= 7'd0;               // open-drain pins released
     end else if (wr_en && wr_addr == ADDR_CONTROL) begin
@@ -282,6 +347,9 @@ module engine (
       pc       <= 6'd0;
       wait_cnt <= 12'd0;
       div_cnt  <= 16'd0;
+      tmo_cnt  <= 12'd0;
+      timed_out    <= 1'b0;
+      timeout_flag <= 1'b0;
     end else if (wr_en && wr_addr == ADDR_DIVIDER) begin
       div      <= wr_data;
       div_cnt  <= 16'd0;
@@ -340,14 +408,6 @@ module engine (
                 od_low[arg[2:0]] <= ~out_bit;
               osr <= arg[10] ? {osr[6:0], 1'b0}     // MSB first (SPI, I2C)
                              : {1'b0, osr[7:1]};    // LSB first (UART)
-              // side-set: pin arg[7:4] = arg[9], same tick. Written last,
-              // so it wins if side pin == data pin.
-              if (arg[8]) begin
-                if (!arg[7])
-                  pins_out[arg[6:4]] <= arg[9];
-                else if (arg[6:4] != 3'd7)
-                  od_low[arg[6:4]] <= ~arg[9];
-              end
               pc <= pc + 6'd1;
             end
             OP_IN: begin
@@ -361,8 +421,23 @@ module engine (
               pc <= pc + 6'd1;        // the RX mailbox block does the copy
             end
             OP_WPIN: begin
-              if (in_bit_in == arg[4])
-                pc <= pc + 6'd1;      // else: stall on this line
+              if (in_bit_in == arg[4]) begin
+                pc        <= pc + 6'd1;
+                timed_out <= 1'b0;
+                tmo_cnt   <= 12'd0;
+              end else if (timeout_reg != 12'd0) begin
+                if (tmo_cnt == timeout_reg - 12'd1) begin
+                  pc           <= pc + 6'd1;   // give up: continue
+                  timed_out    <= 1'b1;
+                  timeout_flag <= 1'b1;
+                  tmo_cnt      <= 12'd0;
+                end else begin
+                  tmo_cnt <= tmo_cnt + 12'd1;
+                end
+              end                     // else: keep waiting
+            end
+            OP_CAP: begin
+              pc <= pc + 6'd1;        // the capture unit acts on cap_fire
             end
             OP_JCND: begin
               if (in_bit_jc == arg[10])
@@ -374,6 +449,14 @@ module engine (
               pc <= pc;               // HALT / unused opcodes
             end
           endcase
+          // Side-set (OUT / DJNZ / IN): written after the case, so it wins
+          // if the side pin is the same as the instruction's own pin.
+          if (side_en) begin
+            if (!side_pin[3])
+              pins_out[side_pin[2:0]] <= side_val;
+            else if (side_pin[2:0] != 3'd7)
+              od_low[side_pin[2:0]] <= ~side_val;
+          end
         end
       end
     end

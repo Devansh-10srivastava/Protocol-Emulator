@@ -16,10 +16,15 @@ Inputs (`IN`, `WAITPIN`, `JCOND`) read `ui_in[4:0]` and `uio[6:0]`; `uio[6:0]` c
 open-drain pins, so UART (TX/RX), SPI (full duplex) and I2C (with ACK and clock stretching) are all just programs.
 
 A timestamped capture unit records every change on `ui_in[0]` and `uio[6:0]` with a cycle-accurate timestamp,
-so the chip can also observe a bus, including while it is driving it.
+so the chip can also observe a bus, including while it is driving it. The program itself can start/stop the
+capture (with a line mask) and drop bookmarks (`MARK`) into the timeline.
+
+Robustness and debug: `WAITPIN` can time out (a dead device does not hang the engine; the program branches to an
+error path), all error flags are in one STATUS register, and debug registers read back the shift registers and counters.
 
 A host loads programs, sends and receives data bytes, and reads status and captures over a 4-wire SPI-style port:
-`ui_in[7:5]` (cs_n, sck, mosi) and `uio[7]` (miso).
+`ui_in[7:5]` (cs_n, sck, mosi) and `uio[7]` (miso). Burst transfers load a whole program, or stream data bytes,
+after a single address (8 bits per data byte). Target clock: 66.7 MHz.
 
 ## How to test
 

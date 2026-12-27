@@ -62,6 +62,10 @@ module tt_um_devansh10_protoemu (
   wire        miso;
   wire [5:0]  pc;
   wire [6:0]  od_low;
+  wire        cap_fire;
+  wire [1:0]  cap_op;
+  wire [7:0]  cap_val;
+  wire        cap_overflow;
 
   loader ld (
       .clk       (clk),
@@ -93,6 +97,10 @@ module tt_um_devansh10_protoemu (
       .rd_addr  (rd_addr),
       .rd_done  (rd_done),
       .rd_data  (eng_rd_data),
+      .cap_overflow (cap_overflow),
+      .cap_fire (cap_fire),
+      .cap_op   (cap_op),
+      .cap_val  (cap_val),
       .pins_out (uo_out),
       .od_low   (od_low),
       .pc       (pc)
@@ -108,7 +116,11 @@ module tt_um_devansh10_protoemu (
       .wr_data (wr_data),
       .rd_addr (rd_addr),
       .rd_done (rd_done),
-      .rd_data (cap_rd_data)
+      .rd_data (cap_rd_data),
+      .cap_fire (cap_fire),
+      .cap_op  (cap_op),
+      .cap_val (cap_val),
+      .overflow_out (cap_overflow)
   );
 
   // Each block returns 0 for addresses it doesn't own.
