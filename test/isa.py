@@ -5,7 +5,7 @@
 
 OP = dict(HALT=0x0, SET=0x1, WAIT=0x2, JMP=0x3, SETP=0x4,
           LOOP=0x5, DJNZ=0x6, PULL=0x7, OUT=0x8,
-          IN=0x9, PUSH=0xA, WAITPIN=0xB, JCOND=0xC)
+          IN=0x9, PUSH=0xA, WAITPIN=0xB, JCOND=0xC, CAP=0xD)
 
 ADDR_CONTROL = 0x80
 ADDR_DIVIDER = 0x81
@@ -19,6 +19,15 @@ ADDR_STATUS = 0xC0     # read: [0] TX FIFO full, [1] RX data available, [2] run,
 ADDR_RX = 0xC1         # read: [7:0] oldest received byte (removes it from the RX FIFO)
 ADDR_LEVELS = 0xC4     # read: [2:0] bytes in TX FIFO, [6:4] bytes in RX FIFO
 FIFO_DEPTH = 4
+ADDR_TIMEOUT = 0x85    # write: [11:0] max ticks a WAITPIN waits (0 = forever)
+ADDR_DBG0 = 0xC5       # read: [15:8] OSR, [7:0] ISR
+ADDR_DBG1 = 0xC6       # read: [7:0] loop counter
+ADDR_DBG2 = 0xC7       # read: [11:0] wait counter
+ADDR_DBG3 = 0xC8       # read: divider counter
+# Burst addresses (loader)
+ADDR_PROG_BURST = 0x40 # + start line: 16 bits per line, auto-increment
+ADDR_MBOX_BURST = 0x86 # 8 bits per byte into the TX FIFO
+ADDR_RX_BURST = 0xD1   # chip sends 8 bits per RX byte
 PROGRAM_LINES = 64
 
 # Input indexes for IN / WAITPIN / JCOND
@@ -27,6 +36,8 @@ def UI(n):             # ui_in[0..4]
     return n
 TX_READY = 5           # TX FIFO has at least one byte from the host
 RX_FULL = 6            # RX FIFO is full (a PUSH now would drop the byte)
+TIMED_OUT = 7          # the last WAITPIN gave up after TIMEOUT ticks
+OSR_BIT0 = 15          # bit 0 of the output shift register (branch on data)
 def UIO(n):            # uio[0..6] (same index for input and open-drain output)
     assert 0 <= n <= 6
     return 8 + n
@@ -70,10 +81,19 @@ def LOOP(n):
     return _enc("LOOP", n)
 
 
-def DJNZ(addr):
-    """Counter - 1; jump to addr if the result is not zero."""
+def _side(side, en_bit, pin_lsb, val_bit):
+    if side is None:
+        return 0
+    pin, val = side
+    assert 0 <= pin <= 15 and val in (0, 1)
+    return (1 << en_bit) | (pin << pin_lsb) | (val << val_bit)
+
+
+def DJNZ(addr, side=None):
+    """Counter - 1; jump to addr if the result is not zero.
+    side=(pin, value) also drives a pin in the same tick."""
     assert 0 <= addr < PROGRAM_LINES
-    return _enc("DJNZ", addr)
+    return _enc("DJNZ", addr | _side(side, 6, 7, 11))
 
 
 def PULL():
@@ -95,10 +115,11 @@ def OUT(pin, msb_first=False, side=None):
     return _enc("OUT", arg)
 
 
-def IN(src, msb_first=False):
-    """Shift one input bit into the input shift register (ISR)."""
+def IN(src, msb_first=False, side=None):
+    """Shift one input bit into the input shift register (ISR).
+    side=(pin, value) also drives a pin in the same tick."""
     assert 0 <= src <= 15
-    return _enc("IN", ((1 if msb_first else 0) << 4) | src)
+    return _enc("IN", ((1 if msb_first else 0) << 4) | src | _side(side, 5, 6, 10))
 
 
 def PUSH():
@@ -116,6 +137,23 @@ def JCOND(addr, src, level):
     """Go to addr if input `src` == level, else continue."""
     assert 0 <= addr < PROGRAM_LINES and 0 <= src <= 15 and level in (0, 1)
     return _enc("JCOND", (level << 10) | (src << 6) | addr)
+
+
+def CAP_START(mask=0):
+    """Start capture (clears the buffer). mask = lines that create entries (0 = all)."""
+    assert 0 <= mask <= 0xFF
+    return _enc("CAP", (0b01 << 10) | mask)
+
+
+def CAP_STOP():
+    """Stop capture (keeps what was recorded)."""
+    return _enc("CAP", 0)
+
+
+def MARK(value):
+    """Store a bookmark (0-255) in the capture timeline."""
+    assert 0 <= value <= 0xFF
+    return _enc("CAP", (0b10 << 10) | value)
 
 
 # ------------------------------------------------------------------ programs
@@ -266,3 +304,19 @@ def i2c_write_program(sda=UIO(0), scl=UIO(1), half_ticks=20):
 
 
 CAPTURE_DEPTH = 32
+
+
+def spi_fast_tx_program(mosi=1, sck=2, cs=3):
+    """Batch A: SPI mode 0 send at 2 ticks per bit (side-set on DJNZ), 10 lines.
+    OUT drives the data bit and SCK low; DJNZ loops and raises SCK in the same tick."""
+    return [
+        SET(1 << cs),                                   # 0: CS high, SCK low
+        PULL(),                                         # 1
+        SETP(cs, 0),                                    # 2
+        LOOP(8),                                        # 3
+        OUT(mosi, msb_first=True, side=(sck, 0)),       # 4: data, SCK low
+        DJNZ(4, side=(sck, 1)),                         # 5: SCK high + loop
+        SETP(sck, 0),                                   # 6
+        SETP(cs, 1),                                    # 7
+        JMP(1),                                         # 8
+    ]
