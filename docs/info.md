@@ -26,7 +26,7 @@ program wrap stream bytes with no gaps; WAITPIN can shift data on the edge it wa
 
 A host loads programs, sends and receives data bytes, and reads status and captures over a 4-wire SPI-style port:
 `ui_in[7:5]` (cs_n, sck, mosi) and `uio[7]` (miso). Burst transfers load a whole program, or stream data bytes,
-after a single address (8 bits per data byte). Target clock: 66.7 MHz.
+after a single address (8 bits per data byte). Target clock: 60 MHz (16.67 ns).
 
 ## How to test
 
