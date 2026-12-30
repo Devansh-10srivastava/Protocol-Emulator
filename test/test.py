@@ -17,7 +17,8 @@ from isa import (ADDR_LEVELS, FIFO_DEPTH, CAPTURE_DEPTH, JMP, JCOND, UI, ADDR_CO
                  uart_rx_program, spi_xfer_program, mirror_program, i2c_write_program,
                  ADDR_TIMEOUT, ADDR_DBG0, ADDR_DBG1, ADDR_PROG_BURST, ADDR_MBOX_BURST,
                  ADDR_RX_BURST, TIMED_OUT, OSR_BIT0, CAP_START, CAP_STOP, MARK,
-                 LOOP, DJNZ, IN, OUT, PULL, PUSH, WAITPIN, spi_fast_tx_program)
+                 LOOP, DJNZ, IN, OUT, PULL, PUSH, WAITPIN, spi_fast_tx_program,
+                 ADDR_STEP, ADDR_BREAK, ADDR_RESUME, ADDR_AUTO, auto_config, BREAK_AT)
 
 BIT_CYCLES = 434          # 50 MHz / 115200 baud
 CLK_PERIOD_NS = 20        # 50 MHz
@@ -954,3 +955,178 @@ async def test_status_capture_overflow(dut):
         host._set(0, n & 1 ^ 1)
         await ClockCycles(dut.clk, 6)
     assert (await host.read(ADDR_STATUS) >> 7) & 1 == 1, "capture overflow in STATUS"
+
+
+
+# ---------------------------------------------------------------- Batch B
+async def sck_rises(dut, rises, cycles, sck=2):
+    """Record the cycle number of every rising edge on uo_out[sck]."""
+    prev = (int(dut.uo_out.value) >> sck) & 1
+    for n in range(cycles):
+        await ClockCycles(dut.clk, 1)
+        now = (int(dut.uo_out.value) >> sck) & 1
+        if now and not prev:
+            rises.append(n)
+        prev = now
+
+
+async def write_regs(host, *pairs):
+    await host.select()
+    for addr, value in pairs:
+        await host.write(addr, value)
+    await host.deselect()
+
+
+async def load_stopped(host, program, divider=0):
+    """Load a program but leave the engine stopped (PC = 0)."""
+    await host.select()
+    await host.write(ADDR_CONTROL, 0)
+    for n, word in enumerate(program):
+        await host.write(n, word)
+    await host.write(ADDR_DIVIDER, divider)
+    await host.deselect()
+
+
+@cocotb.test()
+async def test_autopull_wrap_spi_stream(dut):
+    """Batch B: auto-pull + wrap. A 2-line loop (OUT, SETP) streams 3 bytes with
+    no PULL, no JMP and NO gap between bytes: all 24 SCK rises are evenly spaced."""
+    host = await start(dut)
+    mosi, sck, cs = 1, 2, 3
+    prog = [
+        SET(0),                                     # 0: CS low, SCK low
+        OUT(mosi, msb_first=True, side=(sck, 0)),   # 1: data bit, SCK low (auto-pull)
+        SETP(sck, 1),                               # 2: SCK high; wrap -> 1
+    ]
+    await write_regs(host, (ADDR_AUTO, auto_config(autopull=True, wrap=(1, 2))))
+    await host.load_and_run(prog, divider=7)        # 8 clk per tick, 16 per bit
+    rises = []
+    w = cocotb.start_soon(sck_rises(dut, rises, 1200))
+    device = cocotb.start_soon(spi_device(dut, 3))
+    await host.mailbox_burst(bytes([0xA5, 0x3C, 0x96]))
+    got = await device
+    await w
+    gaps = [b - a for a, b in zip(rises[:24], rises[1:24])]
+    dut._log.info(f"auto-pull stream: got {[hex(g) for g in got]}, gaps {sorted(set(gaps))}")
+    assert got == [0xA5, 0x3C, 0x96]
+    assert gaps == [16] * 23, f"expected a constant 16-cycle bit period, got {gaps}"
+
+
+@cocotb.test()
+async def test_autopush_full_duplex(dut):
+    """Batch B: auto-pull + auto-push + wrap. Full-duplex SPI in a 2-line loop
+    (OUT, IN with side-set): 2 ticks per bit, bytes in and out with no PULL/PUSH."""
+    host = await start(dut)
+    mosi, sck, cs, miso = 1, 2, 3, 1
+    prog = [
+        SET(0),                                           # 0: CS low, SCK low
+        OUT(mosi, msb_first=True, side=(sck, 0)),         # 1: data out, SCK low
+        IN(UI(miso), msb_first=True, side=(sck, 1)),      # 2: data in, SCK high; wrap -> 1
+    ]
+    replies = [0x5A, 0xC3]
+    stream = [(b >> (7 - i)) & 1 for b in replies for i in range(8)]
+    sent = []
+
+    async def device():
+        # SPI mode 0 device holding CS low for several bytes: MISO changes on
+        # SCK falling edges, MOSI is sampled on rising edges.
+        idx, value, bits = 0, 0, 0
+        host._set(miso, stream[0])
+        while (int(dut.uo_out.value) >> cs) & 1 or (int(dut.uo_out.value) >> sck) & 1:
+            await ClockCycles(dut.clk, 1)            # wait until SET(0) has run
+        prev = 0
+        while len(sent) < len(replies):
+            await ClockCycles(dut.clk, 1)
+            pins = int(dut.uo_out.value)
+            now = (pins >> sck) & 1
+            if now and not prev:
+                value, bits = (value << 1) | ((pins >> mosi) & 1), bits + 1
+                if bits == 8:
+                    sent.append(value)
+                    value, bits = 0, 0
+            if prev and not now:
+                idx += 1
+                host._set(miso, stream[idx] if idx < len(stream) else 1)
+            prev = now
+
+    await write_regs(host, (ADDR_AUTO, auto_config(autopull=True, autopush=True, wrap=(1, 2))))
+    await host.load_and_run(prog, divider=3)
+    d = cocotb.start_soon(device())
+    await host.mailbox_burst(bytes([0x81, 0x7E]))
+    await d
+    await ClockCycles(dut.clk, 50)
+    got = await host.rx_burst(2)
+    dut._log.info(f"full duplex: sent {[hex(x) for x in sent]}, received {[hex(x) for x in got]}")
+    assert sent == [0x81, 0x7E]
+    assert got == replies
+
+
+@cocotb.test()
+async def test_single_step(dut):
+    """Batch B: with the engine stopped, each STEP write runs exactly one
+    instruction: the pin and the PC change one line at a time."""
+    host = await start(dut)
+    await load_stopped(host, [SETP(0, 0), SETP(0, 1), SETP(0, 0), HALT()], divider=5)
+    for expect_pin, expect_pc in ((0, 1), (1, 2), (0, 3)):
+        await write_regs(host, (ADDR_STEP, 1))
+        await ClockCycles(dut.clk, 20)
+        st = await host.read(ADDR_STATUS)
+        dut._log.info(f"after STEP: pin {tx(dut)}, PC {(st >> 8) & 0x3F}, run {(st >> 2) & 1}")
+        assert tx(dut) == expect_pin and (st >> 8) & 0x3F == expect_pc and (st >> 2) & 1 == 0
+
+
+@cocotb.test()
+async def test_breakpoint_resume(dut):
+    """Batch B: BREAK at line 2 stops the program before that line, every loop
+    round (STATUS halted bit 14, PC = 2). RESUME continues from there.
+    With the breakpoint off, RESUME runs to the end."""
+    host = await start(dut)
+    prog = [LOOP(3), SETP(0, 0), SETP(0, 1), DJNZ(1), HALT()]
+    await write_regs(host, (ADDR_BREAK, BREAK_AT(2)))
+    await host.load_and_run(prog)
+    for rounds_left in (3, 2):
+        await ClockCycles(dut.clk, 30)
+        st = await host.read(ADDR_STATUS)
+        loop = (await host.read(ADDR_DBG1)) & 0xFF
+        dut._log.info(f"halted: STATUS 0x{st:04X}, PC {(st >> 8) & 0x3F}, loop {loop}, pin {tx(dut)}")
+        assert (st >> 14) & 1 == 1 and (st >> 8) & 0x3F == 2 and (st >> 2) & 1 == 0
+        assert tx(dut) == 0 and loop == rounds_left
+        await write_regs(host, (ADDR_RESUME, 1))
+    await ClockCycles(dut.clk, 30)
+    await write_regs(host, (ADDR_BREAK, 0), (ADDR_RESUME, 1))
+    await ClockCycles(dut.clk, 30)
+    st = await host.read(ADDR_STATUS)
+    assert (st >> 14) & 1 == 0 and (st >> 8) & 0x3F == 4 and tx(dut) == 1, f"STATUS 0x{st:04X}"
+
+
+@cocotb.test()
+async def test_wait_and_shift_spi_target(dut):
+    """Batch B: the chip as an SPI TARGET. WAITPIN with an IN action samples MOSI
+    on the SCK rising edge itself; auto-push + wrap make the loop 2 lines.
+    An external controller sends 2 bytes; the host reads them back."""
+    host = await start(dut)
+    MOSI_IN, SCK_IN, CS_IN = 1, 2, 3          # ui_in pins driven by the controller
+    host._set(CS_IN, 1)
+    host._set(SCK_IN, 0)
+    prog = [
+        WAITPIN(UI(CS_IN), 0),                                        # 0: selected
+        WAITPIN(UI(SCK_IN), 1, action="in", data=UI(MOSI_IN), msb_first=True),  # 1
+        WAITPIN(UI(SCK_IN), 0),                                       # 2: wrap -> 1
+    ]
+    await write_regs(host, (ADDR_AUTO, auto_config(autopush=True, wrap=(1, 2))))
+    await host.load_and_run(prog)
+    await ClockCycles(dut.clk, 10)
+    host._set(CS_IN, 0)
+    half = 8                                   # 16 clk per bit (~4 MHz SCK at 66.7 MHz)
+    for byte in (0xC3, 0x5A):
+        for i in range(7, -1, -1):
+            host._set(MOSI_IN, (byte >> i) & 1)
+            await ClockCycles(dut.clk, half)
+            host._set(SCK_IN, 1)
+            await ClockCycles(dut.clk, half)
+            host._set(SCK_IN, 0)
+    await ClockCycles(dut.clk, 20)
+    host._set(CS_IN, 1)
+    got = await host.rx_burst(2)
+    dut._log.info(f"SPI target received {[hex(g) for g in got]}")
+    assert got == [0xC3, 0x5A]
