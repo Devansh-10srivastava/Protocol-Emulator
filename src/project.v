@@ -2,12 +2,16 @@
  * Copyright (c) 2026 Devansh Srivastava
  * SPDX-License-Identifier: Apache-2.0
  *
- * Top level: connects the loader and the protocol engine to the pins.
+ * Top level: connects the host port, input synchronizers and the protocol
+ * engine to the Tiny Tapeout pins.
+ *
  *   ui_in[7]    : load_cs_n  (host select, active low)
  *   ui_in[6]    : load_sck   (host clock)
- *   ui_in[5]    : load_mosi  (host data)
- *   uo_out[7:0] : engine output pins
- *   uio         : unused for now (inputs)
+ *   ui_in[5]    : load_mosi  (host -> chip)
+ *   ui_in[4:0]  : protocol inputs 0-4 (e.g. UART RX, SPI MISO)
+ *   uo_out[7:0] : protocol outputs 0-7 (push-pull)
+ *   uio[7]      : load_miso  (chip -> host), always an output
+ *   uio[6:0]    : protocol inputs 8-14 (Layer 5 adds open-drain outputs)
  */
 
 `default_nettype none
@@ -23,10 +27,33 @@ module tt_um_devansh10_protoemu (
     input  wire       rst_n     // reset_n - low to reset
 );
 
+  // ---------------------------------------------------------------
+  // Protocol inputs come from outside, unrelated to our clock:
+  // 2-flop synchronizers (fixed 2-cycle delay, no metastability).
+  // ---------------------------------------------------------------
+  reg [11:0] in_meta, in_sync;
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      in_meta <= 12'd0;
+      in_sync <= 12'd0;
+    end else begin
+      in_meta <= {uio_in[6:0], ui_in[4:0]};
+      in_sync <= in_meta;
+    end
+  end
+
+  // Engine input index: 0-4 = ui_in[0..4], 8-14 = uio[0..6]
+  // (5, 6, 7 are internal flags filled in by the engine).
+  wire [15:0] in_bus = {1'b0, in_sync[11:5], 3'b000, in_sync[4:0]};
+
   wire        busy;
   wire        wr_en;
   wire [7:0]  wr_addr;
   wire [15:0] wr_data;
+  wire [7:0]  rd_addr;
+  wire [15:0] rd_data;
+  wire        rd_done;
+  wire        miso;
   wire [4:0]  pc;
 
   loader ld (
@@ -35,10 +62,14 @@ module tt_um_devansh10_protoemu (
       .load_cs_n (ui_in[7]),
       .load_sck  (ui_in[6]),
       .load_mosi (ui_in[5]),
+      .load_miso (miso),
       .busy      (busy),
       .wr_en     (wr_en),
       .wr_addr   (wr_addr),
-      .wr_data   (wr_data)
+      .wr_data   (wr_data),
+      .rd_addr   (rd_addr),
+      .rd_data   (rd_data),
+      .rd_done   (rd_done)
   );
 
   // The engine pauses only when ena is low. Host writes never pause it:
@@ -51,13 +82,17 @@ module tt_um_devansh10_protoemu (
       .wr_en    (wr_en),
       .wr_addr  (wr_addr),
       .wr_data  (wr_data),
+      .in_bus   (in_bus),
+      .rd_addr  (rd_addr),
+      .rd_done  (rd_done),
+      .rd_data  (rd_data),
       .pins_out (uo_out),
       .pc       (pc)
   );
 
-  assign uio_out = 8'd0;
-  assign uio_oe  = 8'd0;
+  assign uio_out = {miso, 7'b0000000};
+  assign uio_oe  = 8'b1000_0000;       // uio[7] = MISO output, others inputs
 
-  wire _unused = &{ui_in[4:0], uio_in, pc, busy, 1'b0};
+  wire _unused = &{uio_in[7], pc, busy, 1'b0};
 
 endmodule

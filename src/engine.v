@@ -7,6 +7,9 @@
  *   Layer 2: loadable program memory + divider
  *   Layer 3: single-pin set, loop counter, shift register (OSR) fed by a
  *            host mailbox, OUT with optional side-set.
+ *   Layer 4: reading pins: IN (input shift register, ISR), PUSH (ISR -> host),
+ *            WAITPIN (wait for a pin level), JCOND (jump on a pin level),
+ *            host read-back of STATUS and RX.
  *
  * Instruction format (16 bits):  [15:12] opcode   [11:0] argument
  *
@@ -23,6 +26,15 @@
  *  0x8  OUT   [2:0] pin, [3] side_en, [6:4] side_pin,    pin = next OSR bit, shift OSR;            1
  *             [7] side_val, [8] msb_first                if side_en: side_pin = side_val in the
  *                                                        SAME tick (e.g. a clock pin)
+ *  0x9  IN    [3:0] input, [4] msb_first                 shift one input bit into the ISR          1
+ *  0xA  PUSH  -                                          RX mailbox = ISR (never stalls; sets      1
+ *                                                        overflow if the host hadn't read it)
+ *  0xB  WAITPIN [3:0] input, [4] level                   stall until input == level                1 (+ stall)
+ *  0xC  JCOND [4:0] addr, [8:5] input, [9] level          go to addr if input == level, else next   1
+ *
+ * Inputs (index for IN / WAITPIN / JCOND), all synchronized (2-cycle delay):
+ *   0-4  ui_in[0..4]      5  TX mailbox full     6  RX mailbox full
+ *   7    constant 0       8-15 in_bus[15:8] (uio pins, from the top level)
  *
  * One tick = (divider + 1) clock cycles. Every instruction has an exact duration.
  *
@@ -31,6 +43,11 @@
  *   0x80       CONTROL: bit0 = run. Any write restarts at line 0.
  *   0x81       DIVIDER: one tick every (value + 1) clocks
  *   0x82       MAILBOX: [7:0] = byte for the next PULL
+ *
+ * Host-readable addresses (read frames):
+ *   0xC0       STATUS: [0] TX mailbox full, [1] RX full, [2] run,
+ *                      [3] RX overflow, [12:8] PC
+ *   0xC1       RX: [7:0] last pushed byte. Reading it clears RX full and overflow.
  */
 
 `default_nettype none
@@ -42,6 +59,10 @@ module engine (
     input  wire        wr_en,     // write from the loader
     input  wire [7:0]  wr_addr,
     input  wire [15:0] wr_data,
+    input  wire [15:0] in_bus,    // synchronized inputs (see index table)
+    input  wire [7:0]  rd_addr,   // host read
+    input  wire        rd_done,
+    output reg  [15:0] rd_data,
     output reg  [7:0]  pins_out,
     output reg  [4:0]  pc
 );
@@ -55,10 +76,16 @@ module engine (
   localparam OP_DJNZ = 4'h6;
   localparam OP_PULL = 4'h7;
   localparam OP_OUT  = 4'h8;
+  localparam OP_IN   = 4'h9;
+  localparam OP_PUSH = 4'hA;
+  localparam OP_WPIN = 4'hB;
+  localparam OP_JCND = 4'hC;
 
   localparam ADDR_CONTROL = 8'h80;
   localparam ADDR_DIVIDER = 8'h81;
   localparam ADDR_MAILBOX = 8'h82;
+  localparam ADDR_STATUS  = 8'hC0;
+  localparam ADDR_RX      = 8'hC1;
 
   reg run;
 
@@ -93,6 +120,7 @@ module engine (
   reg [11:0] wait_cnt;
   reg [7:0]  loop_cnt;
   reg [7:0]  osr;            // output shift register
+  reg [7:0]  isr;            // input shift register
 
   wire active = run & enable;
   wire tick   = active & (div_cnt == div);
@@ -122,6 +150,51 @@ module engine (
   end
 
   // ---------------------------------------------------------------
+  // Inputs: one 16-entry list the instructions pick from by index.
+  // ---------------------------------------------------------------
+  reg       rx_full;
+  wire [15:0] inputs = {in_bus[15:8], 1'b0, rx_full, mbox_full, in_bus[4:0]};
+
+  wire in_bit_in  = inputs[arg[3:0]];   // IN / WAITPIN input
+  wire in_bit_jc  = inputs[arg[8:5]];   // JCOND input
+
+  // ---------------------------------------------------------------
+  // RX mailbox: engine -> host, one byte + "full" + "overflow".
+  // PUSH never stalls, so protocol timing stays exact; if the host was
+  // too slow, the old byte is replaced and overflow is flagged.
+  // ---------------------------------------------------------------
+  reg [7:0] rx_mbox;
+  reg       rx_overflow;
+
+  wire push_fire = tick & (wait_cnt == 12'd0) & (opcode == OP_PUSH);
+  wire rx_read   = rd_done & (rd_addr == ADDR_RX);
+
+  always @(posedge clk) begin
+    if (!rst_n) begin
+      rx_mbox     <= 8'd0;
+      rx_full     <= 1'b0;
+      rx_overflow <= 1'b0;
+    end else if (push_fire) begin
+      rx_mbox     <= isr;
+      rx_full     <= 1'b1;
+      if (rx_full && !rx_read)
+        rx_overflow <= 1'b1;
+    end else if (rx_read) begin
+      rx_full     <= 1'b0;
+      rx_overflow <= 1'b0;
+    end
+  end
+
+  // Host read-back
+  always @(*) begin
+    case (rd_addr)
+      ADDR_STATUS: rd_data = {3'b000, pc, 4'b0000, rx_overflow, run, rx_full, mbox_full};
+      ADDR_RX:     rd_data = {8'h00, rx_mbox};
+      default:     rd_data = 16'h0000;
+    endcase
+  end
+
+  // ---------------------------------------------------------------
   // Control registers + engine core
   // ---------------------------------------------------------------
   always @(posedge clk) begin
@@ -133,6 +206,7 @@ module engine (
       wait_cnt <= 12'd0;
       loop_cnt <= 8'd0;
       osr      <= 8'd0;
+      isr      <= 8'd0;
       pins_out <= 8'hFF;              // idle high
     end else if (wr_en && wr_addr == ADDR_CONTROL) begin
       run      <= wr_data[0];         // start / stop, always from line 0
@@ -197,6 +271,26 @@ module engine (
               if (arg[3])             // side-set: written last, so it wins if
                 pins_out[arg[6:4]] <= arg[7];   // side_pin == data pin
               pc <= pc + 5'd1;
+            end
+            OP_IN: begin
+              if (arg[4])             // MSB first: new bit enters at the bottom
+                isr <= {isr[6:0], in_bit_in};
+              else                    // LSB first (UART): new bit enters at the top
+                isr <= {in_bit_in, isr[7:1]};
+              pc <= pc + 5'd1;
+            end
+            OP_PUSH: begin
+              pc <= pc + 5'd1;        // the RX mailbox block does the copy
+            end
+            OP_WPIN: begin
+              if (in_bit_in == arg[4])
+                pc <= pc + 5'd1;      // else: stall on this line
+            end
+            OP_JCND: begin
+              if (in_bit_jc == arg[9])
+                pc <= arg[4:0];
+              else
+                pc <= pc + 5'd1;
             end
             default: begin
               pc <= pc;               // HALT / unused opcodes

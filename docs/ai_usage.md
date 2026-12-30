@@ -11,3 +11,4 @@ Required by the competition rules. One row per AI-assisted change.
 | 2026-12-17 | Claude (claude.ai) | Layer 1 mini engine (engine.v, ROM program, tests, isa.md) | Pending review | — |
 | 2026-12-17 | Claude (claude.ai) | Layer 2: loader, loadable program memory, clock divider, host-model tests, isa.py | Pending review | — |
 | 2026-12-20 | Claude (claude.ai) | Layer 3: SETP, LOOP/DJNZ, PULL/OUT + mailbox, side-set, write-protect while running; UART mailbox + SPI programs/tests | Pending review | Removed engine pause on host select (would disturb timing of mailbox writes) |
+| 2026-12-20 | Claude (claude.ai) | Layer 4: input sync, IN/PUSH/WAITPIN/JCOND, RX mailbox, host read frames (MISO on uio[7]); UART RX, SPI full duplex, mirror programs + tests | Pending review | — |

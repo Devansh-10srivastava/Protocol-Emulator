@@ -4,12 +4,25 @@
 # Each function returns one 16-bit program line (the seed of the assembler).
 
 OP = dict(HALT=0x0, SET=0x1, WAIT=0x2, JMP=0x3, SETP=0x4,
-          LOOP=0x5, DJNZ=0x6, PULL=0x7, OUT=0x8)
+          LOOP=0x5, DJNZ=0x6, PULL=0x7, OUT=0x8,
+          IN=0x9, PUSH=0xA, WAITPIN=0xB, JCOND=0xC)
 
 ADDR_CONTROL = 0x80
 ADDR_DIVIDER = 0x81
 ADDR_MAILBOX = 0x82
+ADDR_STATUS = 0xC0     # read: [0] TX full, [1] RX full, [2] run, [3] RX overflow, [12:8] PC
+ADDR_RX = 0xC1         # read: [7:0] last pushed byte (clears RX full / overflow)
 PROGRAM_LINES = 32
+
+# Input indexes for IN / WAITPIN / JCOND
+def UI(n):             # ui_in[0..4]
+    assert 0 <= n <= 4
+    return n
+TX_FULL = 5            # host has put a byte in the mailbox
+RX_FULL = 6            # host hasn't read the last pushed byte yet
+def UIO(n):            # uio[0..6]
+    assert 0 <= n <= 6
+    return 8 + n
 
 
 def _enc(op, arg=0):
@@ -72,6 +85,29 @@ def OUT(pin, msb_first=False, side=None):
     return _enc("OUT", arg)
 
 
+def IN(src, msb_first=False):
+    """Shift one input bit into the input shift register (ISR)."""
+    assert 0 <= src <= 15
+    return _enc("IN", ((1 if msb_first else 0) << 4) | src)
+
+
+def PUSH():
+    """RX mailbox = ISR, for the host to read (never stalls)."""
+    return _enc("PUSH")
+
+
+def WAITPIN(src, level):
+    """Stall until input `src` == level."""
+    assert 0 <= src <= 15 and level in (0, 1)
+    return _enc("WAITPIN", (level << 4) | src)
+
+
+def JCOND(addr, src, level):
+    """Go to addr if input `src` == level, else continue."""
+    assert 0 <= addr < PROGRAM_LINES and 0 <= src <= 15 and level in (0, 1)
+    return _enc("JCOND", (level << 9) | (src << 5) | addr)
+
+
 # ------------------------------------------------------------------ programs
 def uart_tx_program(byte, bit_ticks=434, idle_ticks=1000, pin_mask=0x01):
     """Layer 1/2 style: one fixed byte, written out with SET + WAIT per bit (23 lines)."""
@@ -125,4 +161,53 @@ def spi_tx_program(mosi=1, sck=2, cs=3, half_ticks=4):
         SETP(sck, 0),                 # 9
         SETP(cs, 1),                  # 10: deselect
         JMP(1),                       # 11
+    ]
+
+
+def uart_rx_program(rx=UI(0), bit_ticks=434):
+    """Layer 4: receive UART bytes (8N1, LSB first) and push each to the host (9 lines).
+    After the start-bit edge, wait 1.5 bits so each IN samples the middle of a bit."""
+    first = bit_ticks + bit_ticks // 2       # edge -> middle of data bit 0
+    return [
+        WAITPIN(rx, 0),               # 0: wait for the start bit's falling edge
+        WAIT(first - 3),              # 1: WAITPIN(1) + WAIT(first-2) + LOOP(1) = first
+        LOOP(8),                      # 2
+        IN(rx),                       # 3: sample, LSB first
+        WAIT(bit_ticks - 3),          # 4: IN(1) + WAIT(bit-2) + DJNZ(1) = bit
+        DJNZ(3),                      # 5
+        PUSH(),                       # 6: byte -> host (we're in the stop bit)
+        WAITPIN(rx, 1),               # 7: make sure the line is idle again
+        JMP(0),                       # 8
+    ]
+
+
+def spi_xfer_program(mosi=1, sck=2, cs=3, miso=UI(1), half_ticks=4):
+    """Layer 4: SPI mode 0 full duplex, MSB first (14 lines).
+    Sends each mailbox byte on MOSI and pushes the byte read on MISO to the host."""
+    return [
+        SET(1 << cs),                 # 0: CS high, SCK low
+        PULL(),                       # 1
+        SETP(cs, 0),                  # 2
+        LOOP(8),                      # 3
+        OUT(mosi, msb_first=True, side=(sck, 0)),   # 4: data out, SCK low
+        WAIT(half_ticks - 1),         # 5
+        SETP(sck, 1),                 # 6: SCK rising edge
+        IN(miso, msb_first=True),     # 7: read MISO
+        WAIT(half_ticks - 3),         # 8
+        DJNZ(4),                      # 9
+        SETP(sck, 0),                 # 10
+        SETP(cs, 1),                  # 11
+        PUSH(),                       # 12: received byte -> host
+        JMP(1),                       # 13
+    ]
+
+
+def mirror_program(src=UI(2), pin=0):
+    """Layer 4: copy an input pin to an output pin, using JCOND (5 lines)."""
+    return [
+        JCOND(3, src, 1),             # 0
+        SETP(pin, 0),                 # 1
+        JMP(0),                       # 2
+        SETP(pin, 1),                 # 3
+        JMP(0),                       # 4
     ]
